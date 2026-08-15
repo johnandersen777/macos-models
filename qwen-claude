@@ -21,5 +21,9 @@ export ANTHROPIC_DEFAULT_SONNET_MODEL="${MODEL}"
 export ANTHROPIC_DEFAULT_HAIKU_MODEL="${MODEL}"
 export CLAUDE_CODE_SUBAGENT_MODEL="${MODEL}"
 export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY="1"
+# Unknown model: tell Claude Code the real window (llama.cpp runs 64K) and
+# stop it enforcing the 200k assumption it makes for unknown models.
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS="${CLAUDE_CODE_MAX_CONTEXT_TOKENS:-60000}"
+export CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT="1"
 
 exec claude "$@"

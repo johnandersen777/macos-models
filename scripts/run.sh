@@ -25,6 +25,24 @@ command -v llama-server >/dev/null || { echo "missing llama-server (brew install
 command -v switchyard >/dev/null || { echo "missing switchyard CLI — run: uv tool install 'nemo-switchyard[cli]'"; exit 1; }
 [ -f "$SWITCHYARD_CONFIG" ] || { echo "missing config: $SWITCHYARD_CONFIG"; exit 1; }
 
+# Sanitize env inherited from other launchers (e.g. ~/.local/bin/deepseek-claude
+# sets ANTHROPIC_BASE_URL/ANTHROPIC_MODEL/CLAUDE_CODE_SUBAGENT_MODEL to a cloud
+# provider). The Switchyard launcher sets its own values; stale ones would
+# otherwise leak into the child Claude Code and route to the wrong backend.
+for v in \
+    ANTHROPIC_BASE_URL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_MODEL \
+    ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL \
+    ANTHROPIC_SMALL_FAST_MODEL ANTHROPIC_CUSTOM_MODEL_OPTION \
+    CLAUDE_CODE_SUBAGENT_MODEL CLAUDE_CODE_MAX_CONTEXT_TOKENS CLAUDE_CODE_MAX_OUTPUT_TOKENS \
+    CLAUDE_CODE_EFFORT_LEVEL CLAUDE_CODE_ALWAYS_ENABLE_EFFORT; do
+    unset "$v" 2>/dev/null || true
+done
+
+# Unknown model: Claude Code assumes 200k for models it doesn't recognize; our
+# real window is 64K (llama.cpp). Keep auto-compact inside the real window.
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS="${CLAUDE_CODE_MAX_CONTEXT_TOKENS:-60000}"
+export CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT="1"
+
 # Start llama.cpp if not already running on our port.
 if ! curl -fsS "http://127.0.0.1:$LLAMACPP_PORT/health" >/dev/null 2>&1; then
     echo "starting llama.cpp on :$LLAMACPP_PORT ..."
