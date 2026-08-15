@@ -16,9 +16,10 @@ import sys
 from huggingface_hub import list_repo_files, hf_hub_download, snapshot_download
 
 REPO = os.environ.get("MODEL_REPO", "unsloth/Qwen3.8-27B-GGUF")
-# Default quant. Q4_K_M for quality (17.1 GB); use MODEL_PATTERN=UD-IQ2_XXS
-# for a small 8.4 GB footprint, or Q4_K_S / Q3_K_M in between.
-PATTERN = os.environ.get("MODEL_PATTERN", "Q4_K_M")
+# Default quant: UD-Q3_K_XL (12.5 GiB) — best quality that fully offloads to
+# the 18 GB Metal device on a 24 GB Mac. Alternatives: UD-IQ2_XXS (8.4 GiB,
+# max headroom), Q3_K_M (13.8 GiB), Q4_K_M (15.9 GiB — does not fit fully).
+PATTERN = os.environ.get("MODEL_PATTERN", "UD-Q3_K_XL")
 MODELS_DIR = os.path.abspath(
     os.environ.get(
         "MODELS_DIR",

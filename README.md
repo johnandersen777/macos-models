@@ -3,12 +3,17 @@
 Run a local LLM fully offline and use it from **Claude Code** on macOS.
 
 Serves [`unsloth/Qwen3.8-27B-GGUF`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)
-(default: **Q4_K_M**, 17.1 GB for quality; the tiny **IQ2_XXS**, 8.4 GB, is also
-supported for smaller machines) through [`llama.cpp`](https://github.com/ggml-org/llama.cpp)
-on the Metal GPU, and puts [NVIDIA **Switchyard**](https://github.com/NVIDIA-NeMo/Switchyard)
-in front of it as the Anthropic-format gateway Claude Code expects. The [pi
-coding agent](#pi-coding-agent-optional) is wired up too. The whole stack is
-local — once the model is downloaded, no network is ever needed.
+through [`llama.cpp`](https://github.com/ggml-org/llama.cpp) on the Metal GPU,
+and puts [NVIDIA **Switchyard**](https://github.com/NVIDIA-NeMo/Switchyard) in
+front of it as the Anthropic-format gateway Claude Code expects. The [pi coding
+agent](#pi-coding-agent-optional) is wired up too. The whole stack is local —
+once the model is downloaded, no network is ever needed.
+
+**Recommended quant on a 24 GB Mac: `UD-Q3_K_XL` (12.5 GiB)** — the best
+quality that fits the 18 GB Metal device, ~20 tok/s prompt / ~10 tok/s decode,
+and follows instructions (verified: replies `OFFLINE-OK` exactly). `Q4_K_M`
+(15.9 GiB) was tested and **does not fit** on this machine — see
+[Performance & quality notes](#performance--quality-notes).
 
 ## Architecture
 
@@ -50,14 +55,17 @@ tested on a Mac `Mac17,4` with 24 GB unified memory.
 ### 1. Download the model (one-time, needs network)
 
 ```bash
+cd ~/src/johnandersen777/macos-models
 uv run --with huggingface_hub python3 scripts/download_model.py
 ```
 
-Downloads `models/Qwen3.8-27B-Q4_K_M.gguf` (17.1 GiB) by default. Idempotent —
-re-run to verify/skip; already-present files are skipped. For a small footprint:
+Downloads `models/Qwen3.8-27B-UD-Q3_K_XL.gguf` (12.5 GiB) by default. Idempotent
+— re-run to verify/skip; already-present files are skipped. Other quants:
 
 ```bash
-MODEL_PATTERN=UD-IQ2_XXS uv run --with huggingface_hub python3 scripts/download_model.py
+MODEL_PATTERN=UD-IQ2_XXS uv run --with huggingface_hub python3 scripts/download_model.py   # 8.4 GiB, max headroom
+MODEL_PATTERN=Q3_K_M      uv run --with huggingface_hub python3 scripts/download_model.py   # 13.8 GiB
+MODEL_PATTERN=Q4_K_M      uv run --with huggingface_hub python3 scripts/download_model.py   # 15.9 GiB — too big for a 24 GB Mac
 ```
 
 After this, everything below is fully offline.
@@ -71,6 +79,7 @@ ls -lh models/*.gguf
 ### 2. Run Claude Code against the local model
 
 ```bash
+cd ~/src/johnandersen777/macos-models
 ./scripts/run.sh
 # non-interactive:
 ./scripts/run.sh -- -p "say hi"
@@ -91,6 +100,8 @@ Code pointed at `http://127.0.0.1:<port>`.
 For a long-lived server that any tool (not just Claude Code) can use:
 
 ```bash
+cd ~/src/johnandersen777/macos-models
+
 # Terminal 1 — model + Switchyard (requires cargo build, see below)
 ./scripts/run_llamacpp.sh
 ./scripts/serve_switchyard.sh
@@ -124,6 +135,8 @@ does — via `deno run -A npm:@earendil-works/pi-coding-agent` — with a local
 provider declared in `~/.pi/agent/models.json`.
 
 ```bash
+cd ~/src/johnandersen777/macos-models
+
 # one-time: register llama.cpp as the "llama-cpp" provider for pi
 ./scripts/configure_pi.sh
 
@@ -192,11 +205,12 @@ Set by `run.sh` / `qwen-claude` (mirrors `~/.local/bin/deepseek-claude`):
 
 | Env | Default | Meaning |
 |---|---|---|
-| `MODEL` | first `.gguf` in `models/` | model path |
+| `MODEL` | auto (prefers `UD-Q3_K_XL`) | model path |
 | `LLAMACPP_PORT` | `8080` | upstream port |
 | `CTX_SIZE` | `65536` | context window. Claude Code's system prompt + tools already exceed 40K tokens — keep ≥ 65536; try 131072 if RAM allows |
-| `GPU_OFFLOAD` | `999` | layers on Metal (all) |
-| `THINKING` | `off` | Qwen3-family is a reasoning model; thinking burns tokens in `reasoning_content` before any `content` is produced, so it is disabled by default for Claude Code |
+| `GPU_OFFLOAD` | `auto` | layers on Metal. `auto` lets llama.cpp fit the 18 GB Metal device (required for UD-Q3_K_XL on a 24 GB Mac; `999`/all OOMs for 15.9 GB models) |
+| `THINKING` | `off` | Qwen3-family is a reasoning model; thinking burns tokens in `reasoning_content` before any `content` is produced, so it is disabled by default for Claude Code (`--reasoning off`) |
+| `LLAMACPP_EXTRA` | — | extra `llama-server` flags, e.g. `-np 1` (single slot, halves KV memory) or `--no-warmup` |
 
 ## Offline verification
 
@@ -233,30 +247,46 @@ Code off cloud auth.
 
 ## Performance & quality notes
 
-- **Default is `Q4_K_M`** (17.1 GB) — reasonable quality on a 24 GB Mac, but
-  tight on memory: keep `CTX_SIZE` at or below 32768, or drop to `Q4_K_S`
-  (16.1 GB) / `Q3_K_M` (13.8 GB) / `IQ2_XXS` (8.4 GB) for headroom. The stack
-  is quant-agnostic — re-download with a different `MODEL_PATTERN`:
-  ```bash
-  MODEL_PATTERN="Q4_K_S" uv run --with huggingface_hub python3 scripts/download_model.py
-  ```
-- `IQ2_XXS` (2-bit, ~10 tok/s measured) runs comfortably but answers
-  meandering; it was the original default before Q4_K_M was added.
-- Prompt caching helps a lot: a Claude Code session reuses the ~32K-token
-  system prompt across requests (`cached_tokens` in llama.cpp usage).
-- If requests fail with `exceeds the available context size`, raise `CTX_SIZE`
-  (and lower it if you hit memory pressure).
+Measured on a 24 GB Mac (`MTL0` exposes **18 GB** to Metal — macOS reserves the
+rest):
+
+| Quant | Size | Verdict |
+|---|---|---|
+| `UD-Q3_K_XL` | 12.5 GiB | **Recommended.** Fully offloads, ~20 tok/s prompt / ~10 tok/s decode, follows instructions (replies `OFFLINE-OK` exactly) |
+| `UD-IQ2_XXS` | 8.4 GiB | Original default. Comfortable headroom, ~10 tok/s, but answers meander ("Ready. What task?" instead of the requested reply) |
+| `Q3_K_M` | 13.8 GiB | Fits, slightly lower quality than UD-Q3_K_XL |
+| `Q4_K_M` | 15.9 GiB | **Does not fit.** Partial offload runs at 0.7 tok/s prompt — unusable. Kept on disk for other machines |
+
+The stack is quant-agnostic — pick a different one with `MODEL_PATTERN`:
+```bash
+MODEL_PATTERN=UD-IQ2_XXS uv run --with huggingface_hub python3 scripts/download_model.py
+./scripts/run_llamacpp.sh   # picks the best quant present automatically
+```
+
+Prompt caching helps a lot: a Claude Code session reuses the ~35K-token system
+prompt across requests (`cached_tokens` in llama.cpp usage).
+
+Known quirk: through Claude Code's giant tool-laden system prompt, small quants
+can answer "Ready. What task?" instead of the instruction. The direct
+OpenAI API and the pi agent both follow instructions correctly.
 
 ## Troubleshooting
 
 - **`command not found: switchyard`** → `uv tool install 'nemo-switchyard[cli]'`
   (requires Python ≥ 3.12; `uv` downloads one automatically).
+- **`kIOGPUCommandBufferCallbackErrorOutOfMemory`** → model too big for the
+  18 GB Metal device. Use `UD-Q3_K_XL` or smaller; Q4_K_M (15.9 GiB) cannot
+  fully offload. If you must run a big model, add `-np 1 --no-warmup` via
+  `LLAMACPP_EXTRA` and drop `CTX_SIZE`.
 - **400 `exceeds the available context size`** → `CTX_SIZE=131072 ./scripts/run.sh`
 - **Model loads but replies empty** → the model is a reasoning model; ensure
   `THINKING` is `off` (default) so answers land in `content`, not
   `reasoning_content`.
-- **Slow first token on a 44K prompt** → normal for a 2-bit 27B on laptop
-  Metal; later turns are fast via the prompt cache.
+- **Claude Code answers "Ready. What task?"** → small-quant quirk with Claude
+  Code's tool-laden system prompt; the direct API and pi follow instructions.
+  Use `UD-Q3_K_XL` for the best behavior.
+- **Slow first token on a 44K prompt** → normal for a 27B on laptop Metal;
+  later turns are fast via the prompt cache.
 - **`unrecognized_model` warning** → informational; `CLAUDE_CODE_MAX_CONTEXT_TOKENS`
   is already pinned to the real window.
 

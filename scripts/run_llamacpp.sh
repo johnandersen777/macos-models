@@ -23,9 +23,10 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [ -z "${MODEL:-}" ]; then
-    # Prefer a higher-quality quant (Q4_K_M) when present; fall back to the
-    # first GGUF (e.g. the small IQ2_XXS) otherwise.
-    MODEL="$(ls "$REPO_DIR"/models/*Q4_K_M*.gguf 2>/dev/null | head -1)"
+    # Best quant that fits this machine's 18 GB Metal: UD-Q3_K_XL (12.5 GiB),
+    # else the first GGUF (e.g. the small IQ2_XXS). Q4_K_M (15.9 GiB) is too
+    # big to fully offload on a 24 GB Mac and is not preferred.
+    MODEL="$(ls "$REPO_DIR"/models/*UD-Q3_K_XL*.gguf 2>/dev/null | head -1)"
     [ -z "$MODEL" ] && MODEL="$(ls "$REPO_DIR"/models/*.gguf 2>/dev/null | head -1)"
 fi
 PORT="${LLAMACPP_PORT:-8080}"
