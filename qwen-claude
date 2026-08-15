@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Launch Claude Code against the local Qwen model served by Switchyard.
+#
+# Companion to scripts/serve_switchyard.sh (standalone server mode):
+#   1. ./scripts/serve_switchyard.sh            # long-lived Switchyard server
+#   2. ./qwen-claude                            # Claude Code → local Qwen
+#
+# Mirrors the pattern in ~/.local/bin/deepseek-claude: same env vars, but
+# ANTHROPIC_BASE_URL points at our local Switchyard instead of a cloud API.
+set -euo pipefail
+
+SWITCHYARD_PORT="${SWITCHYARD_PORT:-4000}"
+MODEL="${MODEL:-qwen3.8-27b}"
+
+export ANTHROPIC_BASE_URL="http://127.0.0.1:${SWITCHYARD_PORT}"
+export ANTHROPIC_API_KEY=""          # local server — silences auth warning
+export ANTHROPIC_AUTH_TOKEN="switchyard"
+export ANTHROPIC_MODEL="${MODEL}"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="${MODEL}"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="${MODEL}"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="${MODEL}"
+export CLAUDE_CODE_SUBAGENT_MODEL="${MODEL}"
+export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY="1"
+
+exec claude "$@"

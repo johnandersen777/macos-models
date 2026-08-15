@@ -1,0 +1,18 @@
+# Model binaries — downloaded by scripts/download_model.py, NOT committed
+models/*
+!models/.gitkeep
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# OS
+.DS_Store
+
+# Local state
+*.log
+.cache/
+
+# Switchyard source clone (reference only, not vendored into this repo)
+sw/
