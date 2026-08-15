@@ -19,7 +19,12 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MODEL="${MODEL:-$(ls "$REPO_DIR"/models/*.gguf 2>/dev/null | head -1)}"
+if [ -z "${MODEL:-}" ]; then
+    # Prefer a higher-quality quant (Q4_K_M) when present; fall back to the
+    # first GGUF (e.g. the small IQ2_XXS) otherwise.
+    MODEL="$(ls "$REPO_DIR"/models/*Q4_K_M*.gguf 2>/dev/null | head -1)"
+    [ -z "$MODEL" ] && MODEL="$(ls "$REPO_DIR"/models/*.gguf 2>/dev/null | head -1)"
+fi
 PORT="${LLAMACPP_PORT:-8080}"
 CTX_SIZE="${CTX_SIZE:-65536}"
 GPU_OFFLOAD="${GPU_OFFLOAD:-999}"

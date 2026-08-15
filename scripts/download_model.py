@@ -16,7 +16,9 @@ import sys
 from huggingface_hub import list_repo_files, hf_hub_download, snapshot_download
 
 REPO = os.environ.get("MODEL_REPO", "unsloth/Qwen3.8-27B-GGUF")
-PATTERN = os.environ.get("MODEL_PATTERN", "UD-IQ2_XXS")
+# Default quant. Q4_K_M for quality (17.1 GB); use MODEL_PATTERN=UD-IQ2_XXS
+# for a small 8.4 GB footprint, or Q4_K_S / Q3_K_M in between.
+PATTERN = os.environ.get("MODEL_PATTERN", "Q4_K_M")
 MODELS_DIR = os.path.abspath(
     os.environ.get(
         "MODELS_DIR",

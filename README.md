@@ -2,11 +2,13 @@
 
 Run a local LLM fully offline and use it from **Claude Code** on macOS.
 
-Serves [`unsloth/Qwen3.8-27B-GGUF:UD-IQ2_XXS`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)
-(8.4 GB GGUF) through [`llama.cpp`](https://github.com/ggml-org/llama.cpp) on the
-Metal GPU, and puts [NVIDIA **Switchyard**](https://github.com/NVIDIA-NeMo/Switchyard)
-in front of it as the Anthropic-format gateway Claude Code expects. The whole
-stack is local — once the model is downloaded, no network is ever needed.
+Serves [`unsloth/Qwen3.8-27B-GGUF`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)
+(default: **Q4_K_M**, 17.1 GB for quality; the tiny **IQ2_XXS**, 8.4 GB, is also
+supported for smaller machines) through [`llama.cpp`](https://github.com/ggml-org/llama.cpp)
+on the Metal GPU, and puts [NVIDIA **Switchyard**](https://github.com/NVIDIA-NeMo/Switchyard)
+in front of it as the Anthropic-format gateway Claude Code expects. The [pi
+coding agent](#pi-coding-agent-optional) is wired up too. The whole stack is
+local — once the model is downloaded, no network is ever needed.
 
 ## Architecture
 
@@ -51,8 +53,14 @@ tested on a Mac `Mac17,4` with 24 GB unified memory.
 uv run --with huggingface_hub python3 scripts/download_model.py
 ```
 
-Downloads `models/Qwen3.8-27B-UD-IQ2_XXS.gguf` (8.4 GiB). Idempotent — re-run
-to verify/skip. After this, everything below is fully offline.
+Downloads `models/Qwen3.8-27B-Q4_K_M.gguf` (17.1 GiB) by default. Idempotent —
+re-run to verify/skip; already-present files are skipped. For a small footprint:
+
+```bash
+MODEL_PATTERN=UD-IQ2_XXS uv run --with huggingface_hub python3 scripts/download_model.py
+```
+
+After this, everything below is fully offline.
 
 Verify it is cached:
 
@@ -100,6 +108,47 @@ cargo install --locked switchyard-server
 
 (`scripts/run.sh` does not need this — the `switchyard launch` path hosts the
 server in-process through the packaged PyO3 binding.)
+
+## pi coding agent (optional)
+
+[NVIDIA `pi`](https://github.com/NVIDIA-NeMo/pi-agent) (`@earendil-works/pi-coding-agent`)
+is a coding agent that speaks **OpenAI Chat Completions directly**, so it hits
+`llama.cpp` with no Switchyard in the path:
+
+```
+ pi (deno) ──/v1/chat/completions──► llama.cpp ──► models/Qwen3.8-27B-Q4_K_M.gguf
+```
+
+Run it the way the [Cocore gist](https://gist.github.com/4bc317a20dd60a0854470c8246b85903)
+does — via `deno run -A npm:@earendil-works/pi-coding-agent` — with a local
+provider declared in `~/.pi/agent/models.json`.
+
+```bash
+# one-time: register llama.cpp as the "llama-cpp" provider for pi
+./scripts/configure_pi.sh
+
+# terminal 1 — model
+./scripts/run_llamacpp.sh
+
+# terminal 2 — pi (interactive, or -p for one-shot)
+./scripts/run_pi.sh "explain this repo"
+./scripts/run_pi.sh -p "Reply with exactly: PI-OK"
+```
+
+`run_pi.sh` sets `PI_OFFLINE=1` so pi makes no startup network calls. The
+provider entry looks like:
+
+```json
+"llama-cpp": {
+  "baseUrl": "http://localhost:8080/v1",
+  "api": "openai-completions",
+  "apiKey": "none",
+  "models": [{ "id": "qwen3.8-27b" }]
+}
+```
+
+Verified: `pi -p "Reply with exactly: PI-OK"` returns `PI-OK` and issues tool
+calls against the local model.
 
 ## Config
 
@@ -184,12 +233,15 @@ Code off cloud auth.
 
 ## Performance & quality notes
 
-- This is **IQ2_XXS** — an extremely aggressive 2-bit quantization of a 27B
-  model. It runs on a 24 GB Mac (~10 tok/s measured) but is *not* high quality.
-  Expect meandering or non-instruction-following answers. For real coding work,
-  use a larger quant (e.g. `Q4_K_M`, ~16 GB) or a smaller better-quantized
-  model. The stack is quant-agnostic — just re-download with a different
-  `MODEL_PATTERN`.
+- **Default is `Q4_K_M`** (17.1 GB) — reasonable quality on a 24 GB Mac, but
+  tight on memory: keep `CTX_SIZE` at or below 32768, or drop to `Q4_K_S`
+  (16.1 GB) / `Q3_K_M` (13.8 GB) / `IQ2_XXS` (8.4 GB) for headroom. The stack
+  is quant-agnostic — re-download with a different `MODEL_PATTERN`:
+  ```bash
+  MODEL_PATTERN="Q4_K_S" uv run --with huggingface_hub python3 scripts/download_model.py
+  ```
+- `IQ2_XXS` (2-bit, ~10 tok/s measured) runs comfortably but answers
+  meandering; it was the original default before Q4_K_M was added.
 - Prompt caching helps a lot: a Claude Code session reuses the ~32K-token
   system prompt across requests (`cached_tokens` in llama.cpp usage).
 - If requests fail with `exceeds the available context size`, raise `CTX_SIZE`
