@@ -18,6 +18,7 @@ Measured on this box (AMD RX 9070 XT, 16 GB, ROCm 7.2.1):
 | Context | **262,144 tokens**, KV quantised to `q4_0` |
 | VRAM at full context | ~13.8 GiB of 15.9 GiB |
 | Decode | 44 tok/s empty context, 38 at 8K, 25 at 32K |
+| Decode, copy-heavy edit | **147 tok/s** — ngram speculation, on by default |
 | Prefill | ~880 tok/s at 8K, ~450 at 76K |
 
 Decode falls off as the context fills, and prefill falls off faster still — so
@@ -128,6 +129,7 @@ Everything is env-driven; see the header comments in `scripts/run_llamacpp.sh`.
 |---|---|---|
 | `CTX_SIZE` | `262144` | Full window. Costs KV. |
 | `KV_TYPE` | `auto` | **The** decode lever. Resolves to the widest type the context can afford: `f16` ≤ 64K, `q8_0` ≤ 128K, `q4_0` above. |
+| `SPEC_TYPE` | `ngram-simple` | Speculative decoding. **~3x on code edits**, free on prose. `none` disables. |
 | `THINKING` | `on` | Bonsai is a reasoning model. |
 | `REASONING_BUDGET` | `0` | `0` = unlimited. A few thousand bounds a long agent turn. |
 | `GPU_OFFLOAD` | `999` | All layers on the GPU. |
@@ -175,6 +177,21 @@ rationale live in [bench/RESULTS.md](bench/RESULTS.md).
 `--thinking medium`. To embed it — and to time it, since the SDK reports token
 counts but no timing — see [examples/pi-sdk/](examples/pi-sdk/), which follows
 pi's own `packages/coding-agent/examples/sdk`.
+
+### Speculative decoding is on by default, and it is free
+
+Bonsai 2 ships no draft model, so the usual speculative paths have nothing to
+point at — but `--spec-type ngram-simple` needs none: it drafts by matching a
+repeated n-gram against the context, which is exactly what a coding agent's
+turns look like. On a copy-heavy edit (rename a class through a module and
+return the file) it measured **147 tok/s against 49 without**, and on prose it
+measured 37.8 against 38.0 — i.e. nothing. Free where it does not apply, ~3x
+where it does, so it is the default.
+
+One caveat worth knowing before you tune anything: **the gain needs thinking
+off**. Turn `--thinking` up and the model emits reasoning prose instead of
+copied code, which is the case where drafting cannot help. The first attempt to
+measure this returned empty content on every variant for exactly that reason.
 
 ### Thinking is the setting that matters
 
