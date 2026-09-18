@@ -52,10 +52,30 @@ run_one() {
         "$@"
 }
 
+# Order is a confound, not a detail: whichever arm runs second inherits a warmer
+# GPU and a different thermal state, and this script used to always run the
+# baseline first. REVERSE=1 fixes the ordering the other way, so running both
+# and finding the effect persists is the cheap defence. Anything that only
+# shows up in one order is drift, not a result.
+if [ "${REVERSE:-0}" = "1" ]; then
+    FIRST_LABEL=patched;   FIRST_BIN="$PATCH_BIN"
+    SECOND_LABEL=baseline; SECOND_BIN="$BASE_BIN"
+    echo "note: REVERSE=1, running the patched arm first" >&2
+else
+    FIRST_LABEL=baseline;  FIRST_BIN="$BASE_BIN"
+    SECOND_LABEL=patched;  SECOND_BIN="$PATCH_BIN"
+fi
+
 # Each run writes its own json/csv/md; capture the paths so the two can be
 # diffed afterwards rather than only eyeballed.
-BASE_OUT="$(run_one baseline "$BASE_BIN" "$@" | tail -3 | grep -oE '/[^ ]+\.json' | head -1)"
-PATCH_OUT="$(run_one patched "$PATCH_BIN" "$@" | tail -3 | grep -oE '/[^ ]+\.json' | head -1)"
+FIRST_OUT="$(run_one "$FIRST_LABEL" "$FIRST_BIN" "$@" | tail -3 | grep -oE '/[^ ]+\.json' | head -1)"
+SECOND_OUT="$(run_one "$SECOND_LABEL" "$SECOND_BIN" "$@" | tail -3 | grep -oE '/[^ ]+\.json' | head -1)"
+
+if [ "$FIRST_LABEL" = "baseline" ]; then
+    BASE_OUT="$FIRST_OUT"; PATCH_OUT="$SECOND_OUT"
+else
+    BASE_OUT="$SECOND_OUT"; PATCH_OUT="$FIRST_OUT"
+fi
 
 echo
 echo "=== comparison ==="
