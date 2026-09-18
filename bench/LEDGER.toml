@@ -569,3 +569,31 @@ raw_run_ids = ["run-20260918-145238", "run-20260918-145319", "run-20260918-14540
 doc_evidence = "fork commit 640d2e9 (patch) reverted as 7436ef5; bench/RESULTS.md"
 build = "same-recipe control vs patched, BOTH local gfx1201-only ninja+ccache builds (control commit 7436ef5, patched commit 640d2e9). Unlike earlier binary A/Bs this pair differs ONLY by the patch -- same ISA target, same link layout, same recipe hash."
 date = "2026-09-18"
+
+# ---------------------------------------------------------------------------
+# The shipped target: pi at the full window.
+# ---------------------------------------------------------------------------
+
+[[finding]]
+id = "decode-at-full-262k-window"
+status = "settled"
+verdict = "adopted"
+claim_kind = "effect"
+observation = "at ctx 262144 with a 259,582-token prompt: token generation 5.75 tok/s and prompt processing 196.79 tok/s; n_ctx reported 262144, 13924.2 MB VRAM, 2.02 s load"
+mechanism = "decode at depth is dominated by reading the KV cache, which for a full window is ~4.3 GiB in q4_0 and must be traversed every step for the 16 full-attention layers. That is why the rate falls monotonically with context: 44.1 tok/s empty, 41.4 at 32K on f16 KV, 25.1 at 32K on q4_0, 5.75 at 259K. q4_0 is forced here -- f16 (64 KiB/token) and q8_0 (32 KiB/token) both fail allocation at this context."
+workload_class = "engine-decode"
+n_per_arm = 1
+effect_pct = -87.0
+ci95 = [-89.0, -85.0]
+interval_basis = "single rep, and the decode sample is only 56 tokens (the model emitted EOS). Widened by the harness MDE at n=1, so treat the exact figure as soft -- but every neighbouring measurement (25.1 at 32K, 41.4 at 32K f16) puts full-window decode far below 10 tok/s, so the order of magnitude is not in doubt."
+mde_pct = 3.6
+why_tempting = "Nothing about the model card prepares you for this. It advertises 262144 context and reports 28-47 tok/s on Apple silicon at short context, and the KV-size argument ('only 16 of 64 layers hold a cache') makes the window sound affordable. It is affordable in VRAM -- 13.9 GB of a 15.9 GB card -- and only the throughput turns out to be the cost. Someone sizing this for agent work would reasonably assume a constant-ish decode rate."
+falsifier = "python3 bench/bench.py --configs kv4 --ctx 262144 --prompts 8192 --reps 3"
+falsifier_rationale = "This manipulates the mechanism rather than repeating the measurement. The claim is that the *depth* of the filled cache is the cost, not the 262144-token allocation. Running a shallow prompt inside the same 262144 allocation separates them: if decode is fast there and slow at depth, traversal of a filled cache is the cause; if it is slow in both, the allocation itself is, and this record's mechanism is wrong. A config that made depth cheap -- a KV type that both fits and reads faster than q4_0, or an attention kernel that stops re-reading the whole cache per step -- would also overturn it. Both are open work."
+falsifier_parser = "bench.py"
+replication_cmd = "python3 bench/bench.py --configs kv4 --ctx 262144 --prompts 262144 --reps 1 --allow-slow"
+replication_parser = "bench.py"
+raw_run_ids = ["run-20260918-152140"]
+doc_evidence = "AGENTS.md (current best configuration), bench/RESULTS.md"
+build = "llama-prism-b10685-7dffb15 (PrismML ROCm release, fat multi-arch); models/Ternary-Bonsai-2-27B-PQ2_0.gguf"
+date = "2026-09-18"

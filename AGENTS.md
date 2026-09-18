@@ -20,11 +20,27 @@ at 32,534 tokens it is 25.1 tok/s against f16's 41.4
 (`bench/RESULTS.md`, ledger `kv-cache-type-f16-fastest`). The type that fits is
 the one that costs ~39% of decode.
 
-**Decode at the full 262,144 window has not been measured.** The best available
-proxy is 25.1 tok/s at 32,534 tokens with this KV type, and prefill/attention
-costs grow with depth, so the real figure is lower. Measuring it is the single
-most useful open task — it needs ~13 minutes of prefill, which is why it has
-been deferred, not skipped.
+**Measured at last (ledger `decode-at-full-262k-window`):**
+
+| | at 262,144 |
+|---|---|
+| decode | **5.75 tok/s** |
+| prefill | 196.8 tok/s average |
+| cold full-window prefill | **~22 minutes** |
+| VRAM | 13924 MB of 15920 |
+
+So the shipped 262K configuration decodes at **5.75 tok/s** — 7.6x slower than
+empty context. A 500-token answer takes ~87 seconds. The decode figure is a
+single 56-token sample (the model emitted EOS), so treat the exact number as
+soft, but every neighbouring measurement agrees on the order of magnitude.
+
+Two consequences that dominate everything else:
+
+1. **The prompt cache is the product, not an optimisation.** A cold full-window
+   prefill is ~22 minutes; if checkpoints do not fire, every turn pays it.
+2. **Depth is the enemy.** Decode falls 44.1 -> 25.1 -> 5.75 tok/s as context
+   goes empty -> 32K -> 259K, and q4_0 is forced at 262K, so the KV read path
+   is the cost. Optimising the GEMV does nothing for this.
 
 Two headline numbers in `bench/RESULTS.md` are controls, not this config: 147 vs
 49 tok/s on a copy-heavy edit with ngram (`e7393f0`) and 44.1 tok/s
