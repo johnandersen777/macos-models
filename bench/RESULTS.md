@@ -52,8 +52,39 @@ So take the widest type that fits:
 | up to 262144 | `q4_0` | **q8_0 and f16 both OOM at 262144** |
 
 `KV_TYPE` defaults to `auto` and resolves against `CTX_SIZE`
-(`resolve_kv_type` in `scripts/lib/backend.sh`). The 262K window really does
-force q4_0 and its ~25 tok/s; shorter sessions do not have to pay that.
+(`resolve_kv_type` in `scripts/lib/backend.sh`). Shorter sessions do not have
+to pay q4_0's cost.
+
+### Buying a faster KV type back at the full window
+
+Two things were wrong with the first conclusion that "262K forces q4_0".
+
+**The buffer that fails is not the KV cache.** The OOM at 262144 is
+`failed to allocate compute pp buffers` — the *prompt-processing* buffer, which
+`-b` sizes, not the cache. So it is the logical batch that has to come down,
+not just the ubatch. `-ub` alone changes nothing here.
+
+**The 1-bit pack is 1.26 GB smaller**, which is most of what is missing.
+
+Together those fit a q8_0 cache at the full window:
+
+| Weights | KV | flags | loads at 262144 |
+|---|---|---|---|
+| `PQ2_0` | q8_0 | — | no |
+| `PQ2_0` | q8_0 | `-b 512 -ub 128` | no |
+| `PTQ1_0` | q8_0 | `-b 512 -ub 128` | **yes**, 15899 MB |
+| `PTQ1_0` | q8_0 | `-b 256 -ub 64` | **yes**, 16175 MB |
+| `PTQ1_0` | f16 | `-b 512 -ub 128` | no |
+
+The trade is real but plausible: a smaller batch slows prompt processing, while
+q8_0 buys back ~37% decode at depth and `PTQ1_0` costs ~18% on the weight GEMV.
+Whether it nets out ahead is measured, not assumed — see below.
+
+**Asymmetric KV is a trap.** `K=q4_0/V=q8_0` and `K=q8_0/V=q4_0` both load at
+262144 (14575 MB), which looks like a free middle path. It is not: a mixed K/V
+pair has no fused kernel, so prefill collapses from ~700 tok/s to 44 and keeps
+falling (200 → 128 → 93 → 73 → 60 → 51 → 44 across 2K-token chunks). Roughly
+10x slower, and it never finished a 32768-token prefill inside its budget.
 
 ## The rest of the tuning knobs are neutral
 

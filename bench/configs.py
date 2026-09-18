@@ -62,6 +62,13 @@ CONFIGS: dict[str, list[str]] = {
     #   * K and V can be quantised independently. They are not symmetric work:
     #     K feeds the QK^T scores, V feeds the weighted sum, and they need not
     #     carry the same precision for the same speed.
+    # The buffer that actually fails to allocate at 262K is the prompt-
+    # processing one, which -b sizes -- so it is the logical batch that has to
+    # come down, not just the ubatch. Smaller batches mean slower prefill, but
+    # a faster KV type for the whole session is worth more than prefill.
+    "kv8-small": [*BASE, *KV_Q8, "-b", "512", "-ub", "128"],
+    "kv8-tiny": [*BASE, *KV_Q8, "-b", "256", "-ub", "64"],
+    "kv16-small": [*BASE, "-b", "512", "-ub", "128"],
     "kv8-ub128": [*BASE, *KV_Q8, "-ub", "128"],
     "kv8-ub256": [*BASE, *KV_Q8, "-ub", "256"],
     "kv8-ub128-b512": [*BASE, *KV_Q8, "-ub", "128", "-b", "512"],
