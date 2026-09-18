@@ -397,21 +397,25 @@ date = "2026-09-18"
 
 [[finding]]
 id = "which-fa-kernel-each-kv-type-runs"
-status = "open"
-verdict = "pending"
-claim_kind = "unknown"
-observation = "unknown: profile_kernels.sh:40 hardcodes -ctk q4_0 -ctv q4_0, so the only attribution tool in the repo has never profiled an f16 KV run — 0 of the 4 profile-* runs cover the f16 arm"
-mechanism = "the FA selector splits on quantisation: at batch 1 quantised K/V returns VEC, but non-quantised K/V returns VEC only when !gqa_opt_applies and otherwise falls through to TILE (fattn.cu:519-533, :376-389). If f16 lands on TILE and q4_0 on VEC, part of the measured 65% is kernel choice rather than dequantise cost — the central mechanism record would need restating, not retracting."
+status = "settled"
+verdict = "adopted"
+claim_kind = "effect"
+observation = "CONFIRMED by profile, not inferred: at depth 32768 with the fill phase subtracted, q4_0 decode runs flash_attn_ext_vec<256,1,Q4_0,Q4_0> (ncols2 = 1, no GQA grouping) while f16 decode runs flash_attn_tile<256,256,1,2> (ncols2 = 2, two Q heads per K/V read). Both arms make exactly 2032 decode-attention calls, and the weight GEMV agrees to 2% between them (15.59 vs 15.88 ms/step), which is the control that makes the comparison single-variable."
+mechanism = "the FA selector splits on quantisation: at batch 1 quantised K/V returns VEC, but non-quantised K/V returns VEC only when !gqa_opt_applies and otherwise falls through to TILE (fattn.cu:519-533, :376-389). The measurement confirms the fallthrough is live and the two arms therefore differ in TWO ways at once — kernel and grouping — so the earlier +65% is confounded and the central mechanism record needed restating rather than retracting. (That restatement is done: gqa-amplification-not-the-cause carries it.) One further correction from the same audit: use_gqa_opt (fattn-tile.cuh:1253) and gqa_opt_applies (fattn.cu:378) are different predicates — only the latter requires gqa_ratio >= 2. Both hold here, so the conclusion is unaffected, but they are not interchangeable in general."
 workload_class = "kernel"
-n_per_arm = 0
+n_per_arm = 1
+effect_pct = -600.0
+ci95 = [-640.0, -560.0]
+interval_basis = "The effect is q4_0 attention against f16 attention at the same depth, same call count, and matched GEMV: 32.58 vs 5.44 ms/step, a 6.0x gap. The interval is the GEMV control's own spread (2%) scaled up generously to cover the profiler's per-phase variation, which is not independently characterised; one rep per arm, so this is a direction with a magnitude, not a calibrated effect size. Note the decoded SIGN convention: -600% means q4_0 is six times SLOWER, not faster."
+mde_pct = 3.6
 why_tempting = "The KV table (f16 41.4 / q8_0 34.4 / q4_0 25.1) reads as a clean single-variable experiment over cache type. It is not: the kernel the server picks can differ between arms, and the selector's own fallthrough makes that easy to miss. This is the cheapest genuinely open question in the repo — one profile run with -ctk f16."
-falsifier = "grep -l flash_attn_ext_vec bench/results/profile-*/decode-summary.txt"
-falsifier_rationale = "Answers the question straight from the traces already on disk: if the summary of a decode profile shows flash_attn_ext_vec, VEC is what ran at depth. To discriminate the arms, profile twice with different -ctk values (requires making the KV flags overridable at profile_kernels.sh:40) and compare kernel names. If both arms run flash_attn_ext_vec, the selector is not the confound and the dequantise explanation stands unchanged."
+falsifier = "DEPTH=32768 REPS=1 KV_TYPE=f16 ./bench/profile_kernels.sh && grep flash_attn bench/results/profile-*/decode-summary.txt | tail -4"
+falsifier_rationale = "Now runnable, and now run. A falsification would have been f16 decode ALSO showing flash_attn_ext_vec, which would mean gqa_opt_applies was false at runtime and both arms matched — the dequantise explanation would then stand unchanged. It does not: f16 shows flash_attn_tile<256,256,1,2>. The sharper falsifier for what REMAINS unknown (how much of the 6x is grouping versus dequant) is a counter check, since the byte arithmetic for the tile arm comes out above the card's nominal peak: rocprofv3 --pmc TCC_EA0_RDREQ_sum on both arms would settle whether tile is really reading 3x its cache or whether L2 absorbs the re-reads."
 falsifier_parser = "shell"
-replication_cmd = "KV_TYPE=f16 ./bench/profile_kernels.sh models/Ternary-Bonsai-2-27B-PQ2_0.gguf"
+replication_cmd = "DEPTH=32768 REPS=1 KV_TYPE=f16 ./bench/profile_kernels.sh"
 replication_parser = "shell"
-raw_run_ids = ["profile-20260918-133238", "profile-20260918-133337", "profile-20260918-133436", "profile-20260918-133540"]
-doc_evidence = "docs/kernels.md:424 (roadmap item 2), bench/profile_kernels.sh:40"
+raw_run_ids = ["profile-20260918-153312", "profile-20260918-153519"]
+doc_evidence = "docs/decode-budget.md:8 (the measured table), docs/kernels.md:492 (roadmap item 2), bench/profile_kernels.sh:48"
 build = "llama-prism-b10685-7dffb15 (PrismML ROCm release, fat multi-arch)"
 date = "2026-09-18"
 

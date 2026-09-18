@@ -505,26 +505,34 @@ zero `dspark_markov` symbols -- a HIP port, not a config change. The
 third-party MTP pack clamps to one draft token (`num_mtp_layers: 1`) and its
 own authors measured **+1.26%**.
 
-**2. Which flash-attention kernel each KV type runs is now statically
-resolved, and it invalidates a rejection.** At batch 1, quantised K/V returns
-`VEC` unconditionally; f16 returns `VEC` only when `!gqa_opt_applies`, and
-`gqa_opt_applies` is true here (ratio 6, non-null mask, `max_bias == 0`,
-`K->ne[1] % 256 == 0`) -- so f16 falls through to `TILE`
-(`fattn.cu:520-533`, `:376-389`). TILE groups the six sibling Q heads onto one
-KV read (`use_gqa_opt`, `fattn-tile.cuh:1253`, `ncols2=16`); VEC does not
-(`ncols2 = 1`, `fattn-vec.cuh:543`). The refutation of the GQA theory in
-`LEDGER.toml:299` rests on both arms sharing "same kernel, same `ncols2 = 1`,
-same 6x" -- **they do not**. The one run that settles it is a decode profile
-with `-ctk f16 -ctv f16`; `bench/profile_kernels.sh:40` pins q4_0, so it has
-never been taken (tracked as `which-fa-kernel-each-kv-type-runs`).
+**2. SOLVED, and it was the right suspicion.** This item predicted statically
+that the two KV arms of the central A/B run different FA kernels. Profile
+`KV_TYPE=f16 ./bench/profile_kernels.sh` now confirms it at decode:
+q4_0 runs `flash_attn_ext_vec<256,1,Q4_0,Q4_0>` with `ncols2 = 1` (no
+grouping), f16 runs `flash_attn_tile<256,256,1,2>` with `ncols2 = 2` (two Q
+heads per K/V read). Both make 2032 decode-attention calls and the weight GEMV
+matches to 2% between the arms. **q4_0 attention is 32.58 ms/step against
+f16's 5.44 -- 6.0x.** So the earlier +65% is confounded with kernel choice and
+does NOT establish a per-byte dequantise cost. Measured table, the byte
+arithmetic that does not close, and the register audit that kills the
+`ncols2` port are all in `docs/decode-budget.md`; ledger
+`which-fa-kernel-each-kv-type-runs`.
 
-**3. The q4_0 attention read path is the largest measured cost at depth.** The
-KV it moves is 0.57 GiB/step at 18 KiB/token, and it takes ~17 ms of a 39.8 ms
-step -- an effective 36 GB/s, or 215 GB/s even crediting the full 6x request
-amplification. Bringing it to f16's per-byte rate is worth **+65% at 32K
-q4_0**; GEMV work is worth +11% there. It is also the only path where the 6x
-GQA amplification and the two-16-bit-load dequant both live (see "The change
-to try", and item 2 above for the grouping).
+**3. The q4_0 attention read path is the largest measured cost at depth.**
+Measured now rather than inferred: **59.2% of a decode step at 32K**, against
+the 28.3% the GEMV takes -- this item's old "~43%" came from the
+prefill-contaminated trace and understated it. The ranking is unchanged and
+the case is stronger. Two routes, and the second is the one to try first:
+
+- *Fix the load path.* Not width: `memcpy_1<sizeof(int),2>` already loads the
+  full 4-value word and the 4-byte-aligned base it would need does not exist
+  (`qs` at offset 2, stride 18). The live lead is the **double read** -- each
+  word is loaded twice, at shift 0 and shift 4, by different lanes.
+- *Route quantised KV to TILE at batch 1* (`fattn.cu:528-530`). This file has
+  warned against it, but that was a bytes argument (f16 staging ~4.9 GB/step at
+  32K) made before anyone had a *time* for either side. TILE's measured
+  5.44 ms/step absorbs that staging in ~8 ms even at 590 GB/s, against VEC's
+  32.58. **Selector change, not kernel rewrite** -- A/B it.
 
 **4. Check whether checkpoint reuse actually fires. This is the one item here
 whose payoff is not measured in percent of decode.** `--ctx-checkpoints` (default 32), `--cache-ram` (default

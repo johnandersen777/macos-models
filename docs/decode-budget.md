@@ -5,6 +5,87 @@ throughput records in `bench/LEDGER.toml`. No new GPU run. This corrects the
 reading of the depth-32K profile column in `docs/kernels.md:222`, which mixes
 prefill into what it calls decode shares.
 
+## Measured: the two KV arms run different kernels, and 6x different attention
+
+**`which-fa-kernel-each-kv-type-runs` is settled, and the static reading was
+right.** `bench/profile_kernels.sh` now takes `KV_TYPE`, and both arms were
+profiled at the same depth with a third `fill` phase added so the depth prefill
+can be subtracted instead of identified by hand
+(`profile-20260918-153312` q4_0, `profile-20260918-153519` f16):
+
+| | q4_0 | f16 |
+|---|---:|---:|
+| decode attention kernel (2032 calls, both) | `flash_attn_ext_vec<256,1,Q4_0,Q4_0>` | `flash_attn_tile<256,256,1,2>` |
+| GQA grouping | none, `ncols2 = 1` | **yes, `ncols2 = 2`** |
+| attention | **32.58 ms/step** | **5.44 ms/step** |
+| weight GEMV | 15.59 ms/step | 15.88 ms/step |
+| net decode step | 55.03 ms | 26.74 ms |
+| attention share of step | **59.2%** | 20.4% |
+
+Two things follow. First, **the GEMV is the control**: 15.59 vs 15.88 ms is a
+2% spread, so the arms differ only in attention, and the 6.0x attention gap is
+not a whole-run artefact. Second, **the f16-vs-q4_0 A/B is confounded with
+kernel choice** — the earlier +65% cannot be read as a per-byte dequantise cost.
+
+The share correction matters too: attention at depth is **59.2%** of a q4_0
+step, not the ~43% this file previously derived. The 43% came from the
+prefill-contaminated trace, and correcting the contamination moved the number
+*up*, not down.
+
+**What the 6x is made of is unresolved, and one input does not survive
+arithmetic.** TILE at `ncols2 = 2` re-reads K/V `ceil(6/2) = 3` times, so f16
+moves ~6 GiB/step against q4_0's ~3.45 GiB (6x amplification of a 4x smaller
+cache) — that is 1103 GB/s, **above the card's ~640 GB/s nominal peak**. So
+either the amplification model is wrong, or profiled tile time is deflated, or
+L2 is absorbing more than the byte counts assume. Until a counter check
+(`rocprofv3 --pmc TCC_EA0_RDREQ_sum`) says which, treat "1/3 grouping, 2/3
+dequant" style splits as unearned — the *direction* is measured, the *split* is
+not.
+
+**The experiment this opens, which the blueprint previously ruled out.** This
+file used to say "do not force `BEST_FATTN_KERNEL_TILE`", on the grounds that
+staging an f16 copy of the cache costs ~4.9 GB/step at 32K against VEC's 3.6.
+That is a bytes argument, and it was made before anyone had a *time* for either
+side. TILE at 5.44 ms/step absorbs 4.9 GB of staging in ~8 ms even at the
+card's measured 590 GB/s streaming rate — which is 24 ms less than VEC's 32.58.
+If that holds, routing quantised KV to TILE at batch 1 is worth ~+75% on a q4_0
+step, and it is a selector change (`fattn.cu:528-530`), not a kernel rewrite.
+It needs an A/B like every other selector change here, and the staging cost is
+real — but it is no longer a "do not".
+
+## The quantised-KV plan, after the register audit
+
+The GQA-grouping fix for the vec kernel — the "mirror `fattn-tile.cuh:1253`"
+sketch below — **does not survive an audit of the kernel's design**, and the
+reason generalises:
+
+- VEC broadcasts the *entire* Q column into every thread's registers:
+  `Q_i32[ncols][D/(sizeof(int)*nthreads_KQ)]` plus `Q_ds[ncols][D/(2*nthreads_KQ)]`
+  is **40 registers per column** at D=256 with `nthreads_KQ = 2`. Six grouped
+  columns cost 240 against a 256-VGPR cap. The f16-K path is `Q_reg[ncols][D/2/nthreads_KQ]`
+  = 128 regs/column, i.e. **768 registers** — spilling outright.
+- TILE gets grouping nearly free only because it stages Q in shared memory
+  (`fattn-tile.cuh:885,890`): 6 columns cost 1.5 KiB of SRAM there and 768
+  registers here.
+- `nthreads_KQ = 2` is confirmed for this build, not assumed: `hip.h:238`
+  defines plain `RDNA` for the whole family and gfx1201 defines `RDNA4`, so the
+  `#ifdef RDNA` at `fattn-vec.cuh:75` is live.
+
+So the grouping option is a redesign of VEC's Q handling, not a port. Two
+corrections to the sketch below that came out of the same audit: the live Q
+sites for a **q4_0** cache are `:177` and `:198-199`, *not* `:209`/`:222`
+(those are the f16-K branch, a no-op here); and `:110-111` are already per-KV-head
+(they divide by `gqa_ratio`) — the fix is on Q, not K/V.
+
+The remaining live lead in the load path is not width but **the double read**:
+each 4-byte quantised word is loaded twice, once at shift 0 and once at shift 4,
+by different lanes. Fusing so one lane computes both `dp4a` partials halves L1
+wavefronts, and it is the only variant with a traffic argument. Widening
+`ggml_cuda_memcpy_1<sizeof(int), 2>` buys instruction count only: `QI4_0` is 4,
+so that call *already* loads the 4-value word, and the 4-byte-aligned base the
+wider load wants does not exist — `qs` sits at offset 2 with stride 18, so
+addresses are `≡ 2 mod 4` for even blocks.
+
 ## The depth-32K "decode" profile is 58.6% depth-prefill
 
 `bench/profile_kernels.sh:117` runs the decode phase as
@@ -181,14 +262,10 @@ so it does not by itself establish a per-byte dequantise cost, and the GQA
 grouping fix at `docs/kernels.md:208-215` is a first-class target again rather
 than a footnote. This is a static reading of the selector; the one run that
 would make it a measurement is a decode profile with `-ctk f16 -ctv f16`,
-which has never been taken; `bench/profile_kernels.sh:48` now takes the KV type
-from `KV_TYPE` for exactly this run — tracked as
-`which-fa-kernel-each-kv-type-runs`, `LEDGER.toml:399`.
-
-Falsifier: `KV_TYPE=f16 ./bench/profile_kernels.sh` and read the kernel name in
-`decode-summary.txt`. If f16 decode shows `flash_attn_ext_vec`,
-`gqa_opt_applies` was false at runtime and the two arms match; if it shows
-`flash_attn_tile`, this reading is confirmed.
+**TAKEN — confirmed.** `KV_TYPE=f16 ./bench/profile_kernels.sh` shows
+`flash_attn_tile<256,256,1,2>` at decode, so this reading is confirmed rather
+than inferred; see the measured table at the top of this file. The record
+`which-fa-kernel-each-kv-type-runs` is no longer open.
 
 ## How to fix the measurement, once the GPU is free
 
