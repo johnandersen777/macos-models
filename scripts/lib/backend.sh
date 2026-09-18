@@ -69,14 +69,20 @@ resolve_llamacpp_bin() {
         exit 1
     fi
 
+    # Release archives unpack into a version-suffixed directory, and people
+    # commonly drop that inside a per-backend subdir (rocm/, cuda/, ...), so
+    # the binary sits one or two levels down. Cover both, plus a source build.
+    local prism_dir="${PRISM_LLAMACPP_DIR:-$HOME/prism-llama.cpp}"
     local candidate
     for candidate in \
         "$REPO_DIR"/vendor/prism-llama.cpp/*/llama-server \
+        "$REPO_DIR"/vendor/prism-llama.cpp/*/*/llama-server \
         "$REPO_DIR"/vendor/prism-llama.cpp/build/bin/llama-server \
-        "${PRISM_LLAMACPP_DIR:-$HOME/prism-llama.cpp}"/*/llama-server \
-        "${PRISM_LLAMACPP_DIR:-$HOME/prism-llama.cpp}"/build/bin/llama-server
+        "$prism_dir"/*/llama-server \
+        "$prism_dir"/*/*/llama-server \
+        "$prism_dir"/build/bin/llama-server
     do
-        # The globs above expand to themselves when nothing matches.
+        # An unmatched glob expands to itself, which is never executable.
         [ -x "$candidate" ] && { echo "$candidate"; return; }
     done
 

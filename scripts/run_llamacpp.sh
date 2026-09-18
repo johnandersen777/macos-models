@@ -21,11 +21,14 @@
 #                     (~4 GiB). Requires -fa.
 #   GPU_OFFLOAD        layers to offload (default: 999 = all)
 #   THINKING          "on" keeps the model's reasoning mode (default: on).
-#                     Bonsai is a reasoning model and thinks at `xhigh` effort
-#                     by default; see REASONING_BUDGET to cap it.
-#   REASONING_BUDGET  max thinking tokens (0 = unlimited, default). A few
-#                     thousand keeps long agent turns from spending their whole
-#                     budget on reasoning.
+#                     Bonsai is a reasoning model and thinks by default.
+#   REASONING_BUDGET  max thinking tokens (default: unset = the template's own
+#                     default, ie unrestricted). Note the flag's own encoding:
+#                     -1 is unrestricted and 0 ends thinking immediately, so
+#                     this is only passed through when you set it.
+#   REASONING_EFFORT  reasoning effort level handed to the chat template,
+#                     e.g. medium. The model card notes `low` is not really
+#                     supported and behaves like `xhigh`.
 #   THREADS           CPU threads (default: unset = llama.cpp picks)
 #   LLAMACPP_EXTRA    extra llama-server flags (e.g. "--no-warmup")
 set -euo pipefail
@@ -48,7 +51,8 @@ CTX_SIZE="${CTX_SIZE:-262144}"
 GPU_OFFLOAD="${GPU_OFFLOAD:-999}"
 KV_TYPE="${KV_TYPE:-q4_0}"
 THINKING="${THINKING:-on}"
-REASONING_BUDGET="${REASONING_BUDGET:-0}"
+REASONING_BUDGET="${REASONING_BUDGET:-}"
+REASONING_EFFORT="${REASONING_EFFORT:-}"
 THREADS="${THREADS:-}"
 LLAMACPP_EXTRA="${LLAMACPP_EXTRA:-}"
 ALIAS="${MODEL_ALIAS:-ternary-bonsai-2-27b}"
@@ -92,10 +96,14 @@ fi
 ARGS+=(--jinja)
 
 if [ "$THINKING" = "off" ]; then
+    # 0 == "immediate end" for --reasoning-budget; the template kwarg makes it
+    # explicit for templates that gate on enable_thinking instead.
     ARGS+=(--reasoning-budget 0 --chat-template-kwargs '{"enable_thinking":false}')
-elif [ "$REASONING_BUDGET" != "0" ]; then
+elif [ -n "$REASONING_BUDGET" ]; then
     ARGS+=(--reasoning-budget "$REASONING_BUDGET")
 fi
+
+[ -n "$REASONING_EFFORT" ] && ARGS+=(--reasoning-effort "$REASONING_EFFORT")
 
 if [ -n "$THREADS" ]; then
     ARGS+=(-t "$THREADS")

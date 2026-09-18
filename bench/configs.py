@@ -51,6 +51,10 @@ CONFIGS: dict[str, list[str]] = {
     "kv4-ub1024": [*BASE, *KV_Q4, "-ub", "1024"],
     # Batch/ubatch both raised: better prompt-processing throughput, hungrier.
     "kv4-b2048": [*BASE, *KV_Q4, "-b", "2048", "-ub", "512"],
+    # Backend sampling moves the sampler onto the GPU. This model has a
+    # 248,320-token vocabulary, so the per-token logits the CPU sampler would
+    # otherwise chew through are ~1 MB a step.
+    "kv4-bs": [*BASE, *KV_Q4, "-bs"],
     # Thread count matters when some layers spill to CPU.
     "kv4-t8": [*BASE, *KV_Q4, "-t", "8"],
     "kv4-t12": [*BASE, *KV_Q4, "-t", "12"],
