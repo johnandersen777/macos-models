@@ -2,7 +2,7 @@
 # Optional standalone mode: run Switchyard as a long-lived server instead of
 # the in-process launcher used by scripts/run.sh.
 #
-# Claude Code then points at Switchyard directly via env vars (see ./qwen-claude).
+# Claude Code then points at Switchyard directly via env vars (see scripts/bonsai-claude).
 # Requires the Rust binary, which the uv tool install does NOT provide:
 #     cargo install --locked switchyard-server
 #
@@ -10,7 +10,7 @@
 #     ./scripts/serve_switchyard.sh
 #
 # Then in another terminal:
-#     ./qwen-claude
+#     ./scripts/bonsai-claude
 # or set ANTHROPIC_BASE_URL=http://127.0.0.1:4000 ANTHROPIC_MODEL=ternary-bonsai-2-27b
 # ANTHROPIC_AUTH_TOKEN=switchyard ANTHROPIC_API_KEY="" claude
 set -euo pipefail

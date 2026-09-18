@@ -1,11 +1,16 @@
-# Switchyard deployment.
+# Switchyard deployment (standalone mode — see scripts/serve_switchyard.sh).
 #
 # Claude Code speaks the Anthropic Messages API (/v1/messages). Switchyard
 # accepts that, translates it to OpenAI Chat Completions, and forwards to the
 # llama.cpp server serving our local GGUF. See ../README.md for the diagram.
 #
-# Route id ("ternary-bonsai-2-27b") is the model id Claude Code sends (ANTHROPIC_MODEL).
-# Target id ("ternary-bonsai-2-27b") is the model id forwarded to llama.cpp.
+# Most people do not need this file: scripts/bonsai-claude and scripts/bonsai-pi
+# generate an equivalent routing bundle at runtime (scripts/lib/common.sh,
+# ensure_switchyard) so it always points at the current LLAMACPP_PORT.
+#
+# Route id and target id are both "ternary-bonsai-2-27b": the route is what
+# Claude Code sends as ANTHROPIC_MODEL, the target is the model id forwarded to
+# llama.cpp (and the -a alias the server advertises).
 schema_version = 1
 
 # llama.cpp OpenAI-compatible endpoint (started by scripts/run_llamacpp.sh).
@@ -14,11 +19,11 @@ schema_version = 1
 format = "openai_chat"
 base_url = "http://127.0.0.1:8080/v1"
 
-[targets.qwen]
+[targets.bonsai]
 id = "ternary-bonsai-2-27b"
 llm_client = "llamacpp"
 
-[routes.qwen]
+[routes.bonsai]
 id = "ternary-bonsai-2-27b"
 type = "passthrough"
-target = "qwen"
+target = "bonsai"
