@@ -85,11 +85,40 @@ ternary kernels present) but has not been benchmarked head-to-head. On AMD
 APUs PrismML's own community benchmarks show Vulkan winning decode while ROCm
 wins prefill; whether that holds on RDNA4 is untested.
 
+## Thinking control is the biggest practical lever
+
+Validated through pi end to end (`PI_THINKING`, measured with
+`examples/pi-sdk/bench_pi.ts`), same coding prompt, same server:
+
+| `PI_THINKING` | output tokens | wall time | TTFT |
+|---|---:|---:|---:|
+| `medium` | 244 | **6.4 s** | 2.9 s |
+| `off` | 596 | 14.9 s | 11.4 s |
+
+`medium` is **2.3x faster**, and note it beat `off`. That is consistent with
+the model card's warning that unsupported effort values behave like `xhigh`:
+`off` does not actually switch thinking off here, whereas `medium` is one of
+the three values the model genuinely implements. On a ~38 tok/s card, thinking
+tokens are the bulk of a turn, so this single setting outweighs every engine
+knob above combined.
+
+Caveat on the numbers: pi does not itemise reasoning tokens for this provider
+(`reasoning_tokens` reads 0), so the split between thinking and answer is
+inferred from output-token counts against near-identical answer lengths, not
+read directly.
+
+`--reasoning-budget` did **not** work in the same way — 0 and unrestricted
+produced byte-identical output and identical wall time, so it is not a usable
+control on this build. Use the template-level effort value instead.
+
 ## Verified end to end
 
 With the server on `:12434` and the gateway on `:4000`:
 
-- `scripts/bonsai-pi -p "Reply with exactly the word: ok"` → `ok`
-- `deno run -A examples/pi-sdk/bench_pi.ts --json "..."` → `text: "ok"`, usage
-  reported, 21.9 tok/s on a 17-token reply (small-sample, overhead-dominated)
-- `scripts/bonsai-claude -p "..."` → see the run log
+- `scripts/bonsai-pi -p "Reply with exactly: ok"` → `ok`
+- `examples/pi-sdk/bench_pi.ts` → correct answers at **35-37 tok/s**, TTFT
+  ~1.9 s on short prompts. The gateway and the agent layer together cost
+  almost nothing against the raw engine's ~38 tok/s.
+- `scripts/bonsai-claude -p "..."` → `ok` in 22 s with a warm prompt cache
+  (33,301-token system prompt prefilled each cold turn). Verified working, but
+  pi is the lighter validation path.

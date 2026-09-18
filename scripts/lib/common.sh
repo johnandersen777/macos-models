@@ -161,7 +161,16 @@ provider = {
     "api": "openai-completions",
     "apiKey": "none",
     "compat": {"supportsDeveloperRole": False},
-    "models": [{"id": route, "contextWindow": 262144, "maxTokens": 32768}],
+    # "reasoning": true is what makes pi's thinkingLevel reach the model at
+    # all -- without it pi never sends a reasoning option, so PI_THINKING (and
+    # the model's own thinking control) silently does nothing. Bonsai is a
+    # reasoning model, so this is the accurate description of it.
+    "models": [{
+        "id": route,
+        "reasoning": True,
+        "contextWindow": 262144,
+        "maxTokens": 32768,
+    }],
 }
 data = json.load(open(path)) if os.path.exists(path) else {}
 data.setdefault("providers", {})["switchyard"] = provider
