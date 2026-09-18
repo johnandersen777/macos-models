@@ -44,6 +44,18 @@ because it costs nothing where it does not apply: the same flags on prose
 measured 37.8 vs 38.0 tok/s, i.e. nothing. `ngram-cache` is *not* safe and is
 excluded.
 
+It also holds on the KV path that 262K forces. Same workload with **q4_0 KV**
+instead of f16:
+
+| `--spec-type` | TG tok/s | vs none |
+|---|---:|---:|
+| none | 46.8 | — |
+| `ngram-simple` | **84.2** | **+80%** |
+
+So the full-window configuration is not stuck at its slowest number after all:
+at q4_0's ~25 tok/s baseline at 32K depth, speculation is the difference
+between 25 and roughly 45 tok/s on edit-shaped turns.
+
 **Two traps in measuring this.**
 
 First, the effect is invisible unless thinking is off. The initial run returned
