@@ -51,6 +51,28 @@ CONFIGS: dict[str, list[str]] = {
     # bytes -- then the dequantise path, not bandwidth, is the cost, and the
     # attention kernel is where to look next. Only valid at small contexts.
     "kv16": [*BASE],
+
+    # --- squeezing a faster KV type into the full window -------------------
+    # q8_0 KV is 37% faster than q4_0 at depth but was measured NOT to fit at
+    # 262K with the default -ub 512. These are the attempts to buy back the
+    # few hundred MB that costs:
+    #
+    #   * a smaller physical batch shrinks the flash-attention compute buffer,
+    #     which is sized by ubatch, not by context;
+    #   * K and V can be quantised independently. They are not symmetric work:
+    #     K feeds the QK^T scores, V feeds the weighted sum, and they need not
+    #     carry the same precision for the same speed.
+    "kv8-ub128": [*BASE, *KV_Q8, "-ub", "128"],
+    "kv8-ub256": [*BASE, *KV_Q8, "-ub", "256"],
+    "kv8-ub128-b512": [*BASE, *KV_Q8, "-ub", "128", "-b", "512"],
+    "k4-v8": [*BASE, "--cache-type-k", "q4_0", "--cache-type-v", "q8_0"],
+    "k8-v4": [*BASE, "--cache-type-k", "q8_0", "--cache-type-v", "q4_0"],
+    "k4-v8-ub128": [
+        *BASE,
+        "--cache-type-k", "q4_0",
+        "--cache-type-v", "q8_0",
+        "-ub", "128",
+    ],
     # Micro-batch sweep: a larger ubatch needs a larger compute buffer, which
     # competes with the KV cache for the last few hundred MB of VRAM.
     "kv4-ub256": [*BASE, *KV_Q4, "-ub", "256"],
