@@ -45,6 +45,12 @@ CONFIGS: dict[str, list[str]] = {
     "base": [*BASE],
     "kv8": [*BASE, *KV_Q8],
     "kv4": [*BASE, *KV_Q4],
+    # kv16 is an *experiment*, not a candidate: f16 KV cannot hold 262K. It
+    # exists to answer whether quantised KV is itself the long-context decode
+    # penalty. If TG at 32K is no better with f16 KV -- despite moving 2x the
+    # bytes -- then the dequantise path, not bandwidth, is the cost, and the
+    # attention kernel is where to look next. Only valid at small contexts.
+    "kv16": [*BASE],
     # Micro-batch sweep: a larger ubatch needs a larger compute buffer, which
     # competes with the KV cache for the last few hundred MB of VRAM.
     "kv4-ub256": [*BASE, *KV_Q4, "-ub", "256"],

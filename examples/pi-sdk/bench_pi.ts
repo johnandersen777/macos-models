@@ -49,8 +49,22 @@ const provider = arg("PI_PROVIDER", "switchyard");
 const modelId = arg("PI_MODEL", "ternary-bonsai-2-27b");
 const thinkingLevel = arg("PI_THINKING", "medium");
 
+// The SDK types thinkingLevel as a literal union; the env var arrives as a
+// bare string, so cast to whatever the SDK actually declares rather than
+// duplicating the list here (it would drift).
+type SessionOptions = NonNullable<Parameters<typeof createAgentSession>[0]>;
+type ThinkingLevel = NonNullable<SessionOptions["thinkingLevel"]>;
+
 // Only the final assistant message carries the turn's authoritative usage.
-let lastUsage: Usage | null = null;
+//
+// This is written from inside the subscribe callback but read after the await,
+// and TypeScript's control-flow analysis cannot see that the callback ran — it
+// narrows a bare `let` to its literal `null` initialiser and then rejects the
+// property access. Reading it through a holder defeats that narrowing.
+type Captured = { usage: Usage | null };
+const captured: Captured = { usage: null };
+const usage = (): Usage | null => captured.usage;
+
 let firstTokenAt: number | null = null;
 let startedAt = 0;
 let text = "";
@@ -69,7 +83,7 @@ if (!model) {
 const { session } = await createAgentSession({
 	model,
 	modelRuntime,
-	thinkingLevel: thinkingLevel as never,
+	thinkingLevel: thinkingLevel as ThinkingLevel,
 });
 
 try {
@@ -83,7 +97,7 @@ try {
 			}
 		}
 		if (event.type === "message_end" && event.message?.usage) {
-			lastUsage = event.message.usage as Usage;
+			captured.usage = event.message.usage as Usage;
 		}
 	});
 
@@ -91,8 +105,9 @@ try {
 	await session.prompt(prompt);
 	const elapsedMs = performance.now() - startedAt;
 
-	const output = lastUsage?.output ?? 0;
-	const reasoning = lastUsage?.reasoning ?? 0;
+	const final = usage();
+	const output = final?.output ?? 0;
+	const reasoning = final?.reasoning ?? 0;
 	const ttftMs = firstTokenAt ? firstTokenAt - startedAt : elapsedMs;
 	// Reasoning tokens are generated tokens too — they cost the same time — so
 	// they belong in the decode rate. They are also the reason the *visible*
@@ -107,7 +122,7 @@ try {
 			prompt,
 			ttft_ms: Math.round(ttftMs),
 			total_ms: Math.round(elapsedMs),
-			usage: lastUsage,
+			usage: final,
 			output_tokens: output,
 			reasoning_tokens: reasoning,
 			output_tokens_per_second: Number(tokPerSecond.toFixed(2)),
