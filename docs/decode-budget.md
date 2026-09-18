@@ -181,23 +181,24 @@ so it does not by itself establish a per-byte dequantise cost, and the GQA
 grouping fix at `docs/kernels.md:208-215` is a first-class target again rather
 than a footnote. This is a static reading of the selector; the one run that
 would make it a measurement is a decode profile with `-ctk f16 -ctv f16`,
-which has never been taken (`bench/profile_kernels.sh:40` pins q4_0 — tracked
-as `which-fa-kernel-each-kv-type-runs`, `LEDGER.toml:399`).
+which has never been taken; `bench/profile_kernels.sh:48` now takes the KV type
+from `KV_TYPE` for exactly this run — tracked as
+`which-fa-kernel-each-kv-type-runs`, `LEDGER.toml:399`.
 
-Falsifier: `KV_TYPE=f16 ./bench/profile_kernels.sh` (after making line 40
-overridable) and read the kernel name in `decode-summary.txt`. If f16 decode
-shows `flash_attn_ext_vec`, `gqa_opt_applies` was false at runtime and the two
-arms match; if it shows `flash_attn_tile`, this reading is confirmed.
+Falsifier: `KV_TYPE=f16 ./bench/profile_kernels.sh` and read the kernel name in
+`decode-summary.txt`. If f16 decode shows `flash_attn_ext_vec`,
+`gqa_opt_applies` was false at runtime and the two arms match; if it shows
+`flash_attn_tile`, this reading is confirmed.
 
 ## How to fix the measurement, once the GPU is free
 
-Add a prefill-only phase to `bench/profile_kernels.sh` at the same depth, so
-the depth prefill can be subtracted instead of identified by hand:
+Done — `bench/profile_kernels.sh` now runs a `fill` phase at the same depth
+with the same flags, so the depth prefill can be subtracted rather than
+identified by hand:
 
 ```bash
-# prefill only, same depth, same flags -- subtract from the decode phase
-DEPTH=32768 ... llama-bench -m $MODEL -ngl 99 -fa on -ctk q4_0 -ctv q4_0 \
-    -p 0 -n 0 -d 32768 -r 3
+# fill only, same depth, same flags -- subtract from the decode phase
+./bench/profile_kernels.sh    # writes fill-summary.txt beside decode-summary.txt
 ```
 
 The robust check that needs no new code is the call-count invariant above: in

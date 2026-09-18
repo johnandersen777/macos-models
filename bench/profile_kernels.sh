@@ -37,7 +37,16 @@ mkdir -p "$OUT"
 
 # KV flags match the serving config, so we profile the kernels we actually run
 # at full context rather than the f16 defaults.
-COMMON=(-m "$MODEL" -ngl 99 -fa on -ctk q4_0 -ctv q4_0 -r 3)
+#
+# KV_TYPE is overridable because the q4_0-vs-f16 A/B is confounded with kernel
+# *selection* (docs/decode-budget.md:132): quantised K/V takes the VEC kernel
+# unconditionally, while f16 falls through to TILE, which has a GQA-grouped
+# column mode that VEC lacks. Running this with KV_TYPE=f16 is the one
+# measurement that separates "q4_0 is slow because it dequantises" from "q4_0
+# is slow because it runs a different kernel" -- two different projects.
+#   KV_TYPE=f16 ./bench/profile_kernels.sh
+KV_TYPE="${KV_TYPE:-q4_0}"
+COMMON=(-m "$MODEL" -ngl 99 -fa on -ctk "$KV_TYPE" -ctv "$KV_TYPE" -r "${REPS:-3}")
 
 run_phase() {
     local name="$1"; shift
@@ -114,9 +123,20 @@ DEPTH="${DEPTH:-32768}"
 if ! run_phase prefill -p 512 -n 0 "${COMMON[@]}" 2>&1 | tee "$OUT/prefill-summary.txt"; then
     echo "prefill phase failed" >&2
 fi
+# The depth fill, with no decode after it. llama-bench's `-d` fills the cache
+# *before* timing, but the fill is still 58.6% of the dispatches in the trace
+# (docs/decode-budget.md:8), which is why the decode decomposition had to be
+# done by hand. Subtracting this phase from `decode` leaves decode and only
+# decode. `-n 0` also doubles as the falsifier for that file: if the vec
+# attention kernel still appears here with thousands of calls, it is not
+# decode-only and the decomposition is wrong.
+if ! run_phase fill -p 0 -n 0 -d "$DEPTH" "${COMMON[@]}" 2>&1 | tee "$OUT/fill-summary.txt"; then
+    echo "fill phase failed" >&2
+fi
 if ! run_phase decode -p 0 -n 128 -d "$DEPTH" "${COMMON[@]}" 2>&1 | tee "$OUT/decode-summary.txt"; then
     echo "decode phase failed" >&2
 fi
+printf 'kv_type=%s depth=%s reps=%s\n' "$KV_TYPE" "$DEPTH" "${REPS:-3}" >"$OUT/knobs.txt"
 
 echo
 echo "profile written to $OUT"
