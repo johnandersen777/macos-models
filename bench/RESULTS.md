@@ -220,6 +220,29 @@ against ROCm's 46.46 tok/s on the same config. Cross-backend comparison run with
 `bench/compare_bins.sh`; the runtime record that would let someone re-check this
 on a newer driver is now captured by `bench/env_record.py`.
 
+**`expf` → `exp2f` in the FA vec kernel is neutral here.** Upstream PR #23441
+made this change across the FA kernels and measured +4.9% pp512 on gfx1151, and
+the change is algebraically exact — `exp(x) == exp2(x * log2(e))`, and softmax
+only needs the ratio, so the constant folds into the existing subtract for free.
+It does not transfer:
+
+| prompt | control PP | exp2f PP | delta |
+|---:|---:|---:|---:|
+| 511 | 912.8 | 909.7 | -0.3% |
+| 4096 | 943.3 | 943.2 | -0.0% |
+| 8192 | 892.7 | 895.1 | +0.3% |
+
+Decode is flat too (-0.3% to +0.5%). With an MDE of ~0.8% at n=3-5 these are
+all inside noise. Patched and reverted in the fork (`640d2e9`, `7436ef5`).
+gfx1151 is an APU whose FA kernel balance differs from a discrete 9070 XT at
+head_dim 256, where the tile kernel dominates prefill and issues far fewer
+`expf` calls per token — a plausible reason, not a verified one.
+
+Worth noting *how* this one was measured: the control and patched binaries are
+both local ninja+ccache builds from the same recipe, differing only by the
+commit. Earlier binary A/Bs in this repo compared the released fat multi-arch
+binary against a gfx1201-only build, which carries an 8-9% confound of its own.
+
 ## Thinking control is the biggest practical lever
 
 Validated through pi end to end (`PI_THINKING`, measured with

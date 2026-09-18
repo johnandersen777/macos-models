@@ -546,3 +546,26 @@ raw_run_ids = ["run-20260918-144610", "run-20260918-144632"]
 doc_evidence = "bench/RESULTS.md 'Things that did not work out' (Vulkan entry), docs/kernels.md:467 (roadmap item 7)"
 build = "llama-prism-b10685-7dffb15 release, both the ROCm and the -bin-ubuntu-vulkan-x64 asset; models/Ternary-Bonsai-2-27B-PQ2_0.gguf"
 date = "2026-09-18"
+
+# ---------------------------------------------------------------------------
+# Kernel changes measured and reverted.
+# ---------------------------------------------------------------------------
+
+[[finding]]
+id = "exp2f-in-fa-vec-is-neutral"
+status = "rejected"
+verdict = "rejected"
+claim_kind = "effect"
+observation = "expf -> exp2f in the decode flash-attention kernel changes prefill by -0.3% at pp512, -0.0% at pp4096 and +0.3% at pp8192, against an MDE of ~0.8% at n=3-5; decode is flat (-0.3% to +0.5%)"
+mechanism = "The upstream measurement did not transfer. Upstream PR #23441 changed expf to exp2f across the FA kernels and measured +4.9% pp512 on gfx1151. Here the change compiles and is numerically correct (the patched binary answers 2+2=4 and 17*23=391), but expf is evidently not a large enough fraction of prefill time at these shapes for the difference to clear the noise. The most likely reason is that gfx1151 is an APU with a different balance of FA kernels than a discrete RX 9070 XT at head_dim 256, where the tile kernel dominates prefill and issues relatively few expf calls per token."
+workload_class = "engine-prefill"
+why_tempting = "The change is algebraically exact (exp(x) == exp2(x * log2(e)), and softmax only needs the ratio so the constant folds into the existing subtract for free), it strictly reduces instruction count, and it had a published measurement on AMD hardware behind it. Nothing about it looks risky -- which is exactly the shape of change that gets merged on reasoning and never measured. Kept here as a record rather than as code."
+falsifier = "python3 bench/bench.py --configs kv16 --ctx 16384 --prompts 512 --reps 5"
+falsifier_rationale = "The claim is 'this does not move prefill on THIS part at THIS head size'. It would be overturned by a larger prompt sweep or a batch-prefill workload where the vec kernel rather than the tile kernel handles the attention -- the -ub/-b split changes which kernel runs. Testing at a much larger -ub, or on a shape with head_dim <= 128, is the cheap way to see whether the upstream result transfers anywhere here. Equally, a future ROCm or compiler change that stops folding exp2f to one instruction would reopen it."
+falsifier_parser = "bench.py"
+replication_cmd = "./bench/compare_bins.sh /home/johnandersen777/src/prism-llama-src/build-ninja/bin/llama-server /home/johnandersen777/prism-llama.cpp/exp2f-patched/llama-server"
+replication_parser = "compare_bins.sh"
+raw_run_ids = ["run-20260918-145238", "run-20260918-145319", "run-20260918-145406", "run-20260918-145441"]
+doc_evidence = "fork commit 640d2e9 (patch) reverted as 7436ef5; bench/RESULTS.md"
+build = "same-recipe control vs patched, BOTH local gfx1201-only ninja+ccache builds (control commit 7436ef5, patched commit 640d2e9). Unlike earlier binary A/Bs this pair differs ONLY by the patch -- same ISA target, same link layout, same recipe hash."
+date = "2026-09-18"
