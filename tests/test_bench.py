@@ -166,6 +166,24 @@ class TestConfigResolution:
                 assert flags[flags.index("-fa") + 1] == "on", name
 
 
+class TestTimeBudget:
+    """The guard that stops an unattended sweep wandering into a long run."""
+
+    def test_estimate_grows_with_prompt_size(self) -> None:
+        assert bench_mod.estimate_seconds(262144, 128) > bench_mod.estimate_seconds(8192, 128)
+
+    def test_a_full_context_prefill_is_estimated_in_minutes(self) -> None:
+        # If this ever estimates as cheap, the guard has stopped protecting
+        # anything and a 262144-token prefill would run unannounced.
+        assert bench_mod.estimate_seconds(262144, 128) > 600
+
+    def test_a_small_prompt_is_estimated_as_quick(self) -> None:
+        assert bench_mod.estimate_seconds(8192, 128) < 60
+
+    def test_estimate_accounts_for_the_decode_leg(self) -> None:
+        assert bench_mod.estimate_seconds(0, 2048) > bench_mod.estimate_seconds(0, 64)
+
+
 class TestArgParsing:
     def test_parse_int_list(self) -> None:
         assert bench_mod.parse_int_list("0,8192, 262144") == [0, 8192, 262144]
