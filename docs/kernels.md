@@ -125,6 +125,29 @@ GDN state is fixed-size because `mem_size = n_seq_max = 1` with `-np 1`
 (`llama-recurrent.cpp:99-101`). The rows fast path is off on ROCm by design
 (`qwen35.cpp:159-161`). ~192 MB/step, constant. **Do not optimise the SSM path.**
 
+### Found: the Prism types decode at 1 warp per block
+
+`calc_nwarps` (`mmvq.cu:406`) returns **8** warps for the simple vec_dot types
+on RDNA4 when `ncols_dst == 1` — Q4_0, Q4_1, Q5_*、 Q8_0, Q2_K, Q4_K, Q5_K,
+Q6_K, IQ4_NL, IQ4_XS — and **1** for everything else, on the stated grounds
+that complex vec_dots regress from register pressure and lookup-table
+contention at higher thread counts.
+
+`PQ2_0`, `Q2_0` and `Q1_0` are not in that list. Every Bonsai model therefore
+decodes with **one warp per block**, while the closest comparable shape
+(Q4_0 — also a dp4a over unpacked codes with no lookup tables) gets eight.
+
+This looks like an omission rather than a decision: the table predates the
+Prism types, and the fork tunes them explicitly for NVIDIA
+(`mmvq.cu:298`, `type == GGML_TYPE_PTQ1_0 && GGML_CUDA_CC_IS_NVIDIA(cc)`) while
+having no AMD equivalent anywhere. Their `vec_dot` is the same shape as Q4_0's,
+so the reasoning behind the 8-warp list applies unchanged.
+
+Patch: `rdna4-prism-mmvq-nwarps` in the fork clone
+(`/home/johnandersen777/src/prism-llama-src`), one added case list in
+`calc_nwarps`. Decode GEMV is ~70% of time at low depth, so this is the
+highest-leverage kernel change identified so far.
+
 ### The change to try
 
 Not to be attempted until `./bench/profile_kernels.sh` confirms where the
