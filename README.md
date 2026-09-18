@@ -131,7 +131,7 @@ Everything is env-driven; see the header comments in `scripts/run_llamacpp.sh`.
 | `KV_TYPE` | `auto` | **The** decode lever. Resolves to the widest type the context can afford: `f16` ≤ 64K, `q8_0` ≤ 128K, `q4_0` above. |
 | `SPEC_TYPE` | `ngram-simple` | Speculative decoding. **~3x on code edits**, free on prose. `none` disables. |
 | `THINKING` | `on` | Bonsai is a reasoning model. |
-| `REASONING_BUDGET` | `0` | `0` = unlimited. A few thousand bounds a long agent turn. |
+| `REASONING_BUDGET` | unset | Thinking budget *in tokens*. `-1` = unrestricted, `0` = end thinking **immediately**, `N>0` = cap at N. Unset by default, which leaves the template's own default (unrestricted). Note `0` means the opposite of "no limit" — this row previously said `0 = unlimited`, which was wrong in both directions. |
 | `GPU_OFFLOAD` | `999` | All layers on the GPU. |
 | `LLAMACPP_BIN` | auto | Path to the fork's `llama-server`. |
 

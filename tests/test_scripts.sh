@@ -122,6 +122,28 @@ chmod +x "$TMP/prism-llama.cpp/cuda/llama-prism-flat/llama-server"
 check "finds a binary one level deep too" \
     "yes" "$(probe "PRISM_LLAMACPP_DIR=$TMP/prism-llama.cpp; [ -x \"\$(resolve_llamacpp_bin)\" ] && echo yes || echo no")"
 
+# --- documentation drift ---------------------------------------------------
+# The README claimed `REASONING_BUDGET 0 = unlimited`. The flag means the exact
+# opposite: 0 ends thinking immediately, and -1 is unrestricted. The semantics
+# live in shell, not in the binary's --help, so a test that greps --help would
+# have passed while the README stayed wrong. Assert the shell mapping and the
+# doc against each other instead.
+echo "documentation"
+
+check "thinking-off maps to an immediate end, not 'no limit'" \
+    "1" "$(grep -c -- '--reasoning-budget 0' "$REPO_DIR/scripts/run_llamacpp.sh")"
+
+# Anchor on the table row, not the whole file: the surrounding prose explains
+# the old mistake and legitimately contains the offending phrase.
+check "the README's config table no longer defaults REASONING_BUDGET to 0" \
+    "0" "$(grep -c '^| `REASONING_BUDGET` | `0` |' "$REPO_DIR/README.md")"
+
+check "the README documents -1 as the unrestricted value" \
+    "1" "$(grep -c 'REASONING_BUDGET.*-1.*unrestricted' "$REPO_DIR/README.md")"
+
+check "REASONING_BUDGET defaults to unset, not 0" \
+    "1" "$(grep -c 'REASONING_BUDGET:-}' "$REPO_DIR/scripts/run_llamacpp.sh")"
+
 echo
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
