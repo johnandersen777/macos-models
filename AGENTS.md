@@ -51,6 +51,13 @@ empty context. A 500-token answer takes ~87 seconds. The decode figure is a
 single 56-token sample (the model emitted EOS), so treat the exact number as
 soft, but every neighbouring measurement agrees on the order of magnitude.
 
+**This 5.75 predates the TILE routing change and is therefore a floor, not the
+current figure.** Attention was 59.2% of a q4_0 decode step at 32K and grows
+with depth, and TILE cut attention 6.2x — so the 262K number should have moved
+substantially and has not been re-measured. Until it is, quote 5.75 only with
+that caveat, or re-measure. (`decode-at-full-262k-window` is not superseded:
+nothing has contradicted it, the configuration under it simply changed.)
+
 Two consequences that dominate everything else:
 
 1. **The prompt cache is the product, not an optimisation.** A cold full-window
