@@ -167,7 +167,26 @@ and a tok/s number, and **neither is the one the research notes predicted.**
    pre-existing CLI/server path"*. That file is the only working driver and is
    the reference implementation for fixing this.
 
-**Do not start with the HIP port.** The notes say the Markov head is
+**SOLVED — and the HIP port turned out to be the 4x, not a prerequisite.** The
+drafter now runs in `llama-server` and takes TG from **49.58 to 101.26 tok/s at
+ctx 32768 (+104%)**, with 94.3% acceptance. The three arms, identical drafting:
+
+| arm | TG | Markov |
+|---|---:|---|
+| `none` | 49.58 | — |
+| `dspark` | 25.71 | host, 119 ms/call |
+| `dspark` + `LLAMA_DSPARK_MARKOV_CUDA=1` | **101.26** | **HIP, 2.1 ms/call** |
+
+**`LLAMA_DSPARK_MARKOV_CUDA=1` is required.** The Markov backend is chosen at
+runtime (`speculative.cpp:363-375`); unset selects the scalar host loop, which
+costs ~9.9 s of a 15.6 s generation and makes a 94%-acceptance drafter *slower
+than no speculation at all*. Ledger `dspark-draft-model-doubles-decode`.
+
+Not yet covered: this is ctx 32768 with thinking **off**. The product is
+reasoning ON at 262144, and whether a trained drafter survives reasoning-on
+(unlike ngram, which was neutral) is the open question.
+
+**Do not start with the HIP port for the wrong reason.** The notes say the Markov head is
 CUDA/Metal-only and needs porting. That is true of the kernel and irrelevant to
 whether dspark runs: the Markov resample is an optional *acceleration* of a step
 that already has host fallbacks (`speculative.cpp:758`, plus a BLAS path). The
