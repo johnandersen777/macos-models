@@ -407,76 +407,163 @@ BENCH_BIN=./llama.cpp/build/bin/llama-server \
 Ranked by (expected gain x probability) / effort. Sources are worth reading
 before re-deriving any of this.
 
-**1. Speculative decoding is the only lever that gives a multiple, and it is a
-config change.** Every kernel item below is fighting for <=1.3x against a
-`bytes / bandwidth` bound: measured coalesced *read* on this card is ~590 GB/s
-(92% of the 640 nominal), and the GEMV already achieves roughly 440 of it. The
-only thing that changes the numerator is reading the 7.21 GB weights once for
-several tokens. ngram drafting needs no draft model and is reported at ~1.00x
-on prose but **1.87x on rewrites, 5.24x on JSON edits, 9.27x on near-copy
-bugfixes** -- which is most of what a coding agent does. Two important
-mechanics: `ncols_dst` above 6 hits a VGPR cliff (measured 223 and 233 VGPRs at
-7 and 8, with instruction counts *dropping*), so cap draft length at 6; and
-thinking mode turns a copy-heavy edit back into prose and destroys the gain,
-so this composes with the effort setting rather than replacing it.
-`bench/spec_bench.py` tests exactly this workload.
+**Read `docs/decode-budget.md` first.** It re-derives the decode budget from
+the traces already on disk and corrects two premises this list used to rest on:
 
-**2. Confirm which flash-attention kernel each KV type actually runs.** This
-gates the central measurement above. The selector splits on quantisation: at
-batch 1, quantised K/V returns `VEC`, but *non-quantised* K/V returns `VEC`
-only when `!gqa_opt_applies` and otherwise falls through to `TILE`
-(`fattn.cu:519-533`, `:376-389`). If f16 lands on TILE and q4_0 on VEC, the
-"f16 is 65% faster" table compares two different kernels and part of the gap
-is kernel choice rather than the dequantise cost. Cheap to settle with a
-kernel-trace invocation count over a pure-decode window.
+- The GEMV is at **~450 GB/s, ~76% of the measured 590 GB/s streaming floor**
+  -- not 318 GB/s / 50%. The 318 figure is a *whole-step* number; the GEMV is
+  only ~70% of a depth-0 step, so dividing it by the whole step understates it
+  by that factor. Remaining GEMV headroom is **~1.3x, and ~8-11% end-to-end**.
+- The depth-32K column in "Profiled: where decode time actually goes" is
+  **58.6% depth-prefill**, not a decode breakdown. `-d 32768` prefills inside
+  the same trace, and `flash_attn_tile` (1,024 calls = 64 chunks x 16 layers)
+  is provably prefill. The "attention ~44% at depth" reading in "Where the gap
+  is" is therefore unsupported as written.
 
-**3. `expf` -> `exp2f` in the FA kernels.** There is no `exp2f` anywhere in
-this tree and there are five `expf` sites in `fattn-vec.cuh`, including one at
-the same cadence as the KQ dot (`:301`). Without `-ffast-math` that is the
-software exp path. Upstream PR #23441 made this exact change and measured
-+4.9% pp512 on gfx1151. About ten lines.
+Also: **the two KV arms of the central f16-vs-q4_0 A/B run different FA
+kernels** (`docs/decode-budget.md`), which makes item 2 below load-bearing
+rather than a footnote.
 
-**4. Check whether checkpoint reuse actually fires.** `--ctx-checkpoints`
-(default 32), `--cache-ram` (default 8192) and `--cache-idle-slots` are already
-on by default here, so our `kv4-cache` config was nearly a no-op and has never
-been run. The live question is whether the *hybrid* path works: upstream fixes
-for a `pos_min` bug that makes the checkpoint search always fail (PRs #23121,
-#24797) are **not** in this fork. The fallback is safe but expensive -- a full
-re-prefill every turn. Distinguish by counting `restored context checkpoint`
-against `forcing full prompt re-processing` in the server log. Useful sizing
-fact: checkpoints store `PARTIAL_ONLY` state, i.e. the recurrent state only,
-~155 MiB each for this model -- not KV.
+**1. Speculative decoding is the only lever that gives a multiple.** Every
+kernel item below is fighting for <=1.3x against a `bytes / bandwidth` bound.
+The only thing that changes the numerator is reading the 7.21 GB weights once
+for several tokens. Measured here: **+197% on a copy-heavy edit with thinking
+OFF** (49.4 -> 147.0 tok/s); **neutral with thinking ON** because the model
+spends the whole budget reasoning and emits nothing to draft against
+(`bench/RESULTS.md`, `LEDGER.toml:166`). Three concrete facts the previous
+version of this item got wrong or omitted:
 
-**5. `--kv-mean-center`, for quality at 262K, free at decode time.** The tool
-ships in our install (`llama-kv-mean-center`). q4_0 K is symmetric and
-zero-point-free, so a per-channel mean wastes range; subtracting it is exactly
-correctness-preserving in infinite precision because the `q·k̄` term is
-constant across a row and softmax is invariant. Requires `-ctk q4_0`, which is
-what 262K forces anyway. PrismML publish no measured gain for a trained model,
-so treat the magnitude as unknown.
+- **`--spec-draft-n-max` does not control the ngram draft length.**
+  `common_speculative_n_max` uses `spec->ngram_simple.size_m` for the ngram
+  types (`speculative.cpp:3047-3048`), whose default is **48**
+  (`common.h:361`). The knob is `--spec-ngram-simple-size-m`. The doc's own
+  "cap draft length at 6" advice is unimplemented, and the flag a reader would
+  reach for would silently do nothing. Source docs also suggest
+  `--spec-draft-n-max 64` for ngram (`docs/speculative.md:176`), which is
+  equally misleading.
+- **The ngram flag surface has never been varied.** `bench/spec_bench.py:118-123`
+  passes a bare `--spec-type` and nothing else. `size-m` (48), `min-hits` (1)
+  and the whole `ngram-mod` `n-*` set are at defaults in every measurement.
+- **`ngram-map-k4v` is untested here** and is the variant upstream singles out
+  for "a lot of longer repetitions" with a short high-precision draft
+  (`docs/speculative.md:190-199`); it is not in `bench/configs.py` at all.
 
-**6. `-DGGML_CUDA_FA_ALL_QUANTS=ON` unlocks asymmetric K/V.** The earlier
-"asymmetric KV is 10x slower" finding is wrong in an important way: it is
-*refused*, not slow. `fattn.cu:442-446` returns `BEST_FATTN_KERNEL_NONE` when
-`K->type != V->type` unless that flag is set, so the model leaves the FA path
-entirely. Dumping our shipped binary confirms only four matched pairs are
-compiled (f16/f16, q4_0/q4_0, q8_0/q8_0, bf16/bf16). The flag is OFF by
-default. It does not rescue 262K (q8_0 K costs 4.3 GiB), but it makes
-`K=q8_0/V=q4_0` a supported option at <=131072.
+Draft models: none is obtainable. PrismML's first-party dspark drafter exists,
+but its Markov head is compiled **CUDA/Metal only**
+(`common/CMakeLists.txt:215`, `:224`) and the ROCm `libllama-common.so` exports
+zero `dspark_markov` symbols -- a HIP port, not a config change. The
+third-party MTP pack clamps to one draft token (`num_mtp_layers: 1`) and its
+own authors measured **+1.26%**.
 
-**7. Re-run the Vulkan head-to-head.** Same-commit Vulkan build, never
-benchmarked. Community RDNA4 data has Vulkan ahead on decode for a different
-model/quant (Llama-2-7B Q4_0: 137 vs 101 tok/s tg128), attributed to RDNA4
-running wave32. That may not transfer, but it is minutes to check with
-`BENCH_BIN=` and the existing harness.
+**2. Which flash-attention kernel each KV type runs is now statically
+resolved, and it invalidates a rejection.** At batch 1, quantised K/V returns
+`VEC` unconditionally; f16 returns `VEC` only when `!gqa_opt_applies`, and
+`gqa_opt_applies` is true here (ratio 6, non-null mask, `max_bias == 0`,
+`K->ne[1] % 256 == 0`) -- so f16 falls through to `TILE`
+(`fattn.cu:520-533`, `:376-389`). TILE groups the six sibling Q heads onto one
+KV read (`use_gqa_opt`, `fattn-tile.cuh:1253`, `ncols2=16`); VEC does not
+(`ncols2 = 1`, `fattn-vec.cuh:543`). The refutation of the GQA theory in
+`LEDGER.toml:299` rests on both arms sharing "same kernel, same `ncols2 = 1`,
+same 6x" -- **they do not**. The one run that settles it is a decode profile
+with `-ctk f16 -ctv f16`; `bench/profile_kernels.sh:40` pins q4_0, so it has
+never been taken (tracked as `which-fa-kernel-each-kv-type-runs`).
 
-**8. The gfx1201 prefill regression.** Upstream issue #26220: after the
+**3. The q4_0 attention read path is the largest measured cost at depth.** The
+KV it moves is 0.57 GiB/step at 18 KiB/token, and it takes ~17 ms of a 39.8 ms
+step -- an effective 36 GB/s, or 215 GB/s even crediting the full 6x request
+amplification. Bringing it to f16's per-byte rate is worth **+65% at 32K
+q4_0**; GEMV work is worth +11% there. It is also the only path where the 6x
+GQA amplification and the two-16-bit-load dequant both live (see "The change
+to try", and item 2 above for the grouping).
+
+**3. Check whether checkpoint reuse actually fires -- and this outranks the
+kernel items.** `--ctx-checkpoints` (default 32), `--cache-ram` (default
+8192) and `--cache-idle-slots` are already on by default here, so our
+`kv4-cache` config was nearly a no-op and **has never been run**: there is no
+`kv4-cache` server log and no `agent-*` artefact in `bench/results/`. The live
+question is whether the *hybrid* path works: upstream fixes for a `pos_min`
+bug that makes the checkpoint search always fail (PRs #23121, #24797) are
+**not** in this fork. The fallback is safe but expensive -- a full re-prefill
+every turn, and an agent turn re-sends ~33K tokens, which is 50-70 s at our
+measured deep-prefill rates. That dwarfs every decode lever on this page
+combined. Distinguish by counting `restored context checkpoint` against
+`forcing full prompt re-processing` in the server log. Sizing fact:
+checkpoints store `PARTIAL_ONLY` state, i.e. the recurrent state only, ~155 MiB
+each for this model -- not KV. Note the existing `cacheRead: 2907` evidence
+(`bench/RESULTS.md:198`) is from a *15-token* prompt and proves nothing about a
+33K system prompt.
+
+**4. `expf` -> `exp2f` in the FA kernels -- TRIED, MEASURED NEUTRAL, DROPPED.**
+This was item 3. It was implemented (`640d2e9`) and reverted (`7436ef5`) with
+an empty revert body, then measured properly in `LEDGER.toml:555`: prefill
+-0.3% / -0.0% / +0.3% at pp512/4096/8192 against an MDE of ~0.8%, decode flat.
+The upstream +4.9% on gfx1151 did not transfer to gfx1201 at head_dim 256. Do
+not re-open without a shape change (head_dim <= 128) or a compiler change.
+
+**5. The GEMV is latency-bound, not bandwidth-bound, and the ceiling is small.**
+Counted from source: ~2.3 ALU ops/weight is ~16% lane utilisation, and the
+kernel is at ~76% of the achievable memory rate, so neither ALU nor bytes is
+the limit -- outstanding loads are. The one measured attempt in this direction
+(`nwarps=8`) regressed because `blocks_per_iter = 64 > blocks_per_row_x = 40`.
+The honest version is a **shape-aware warp count** that picks `nwarps` so
+`blocks_per_iter` divides `blocks_per_row_x`, rather than a fixed table.
+Expected **<=8% end-to-end**; low ceiling, known-tricky. Falsifier:
+`rocprofv3 --pmc SQ_INSTS_VALU SQ_INSTS_VMEM SQ_WAVES` over a pure-decode
+window (check the counter names exist on gfx1201 with `rocprofv3 --list-avail`
+first). Void if `mul_mat_vec_q<PQ2_0>` already sustains >=540 GB/s.
+
+**6. `PTQ1_0` loses to two ROCm `#if` guards, not to 1-bit packing -- and
+fixing them is worth ~+14%.** The vectorised ternary kernel
+`vec_dot_ptq1_0_q8_1_multi` is compiled out on HIP (`vecdotq.cuh:807`), so
+ROCm runs a **scalar** fallback (`:899-940`, ~1 MAC/instruction) at ~3.5x the
+issue slots per byte of `PQ2_0`'s dp4a path; and `PTQ1_0` can never use MMQ on
+ROCm (`mmq.cu:374-378`, and zero `PTQ1_0` entries in `mmq-config-rdna4.cuh`),
+so prefill falls to a dequant-to-f16 GEMM. The HIP-native template already
+exists one function away (`q1_0_unpack4_hip`, `q2_0_symbols4_hip` using
+`__builtin_amdgcn_perm`, `:689-705`). Best case is `PTQ1_0` at ~50 tok/s
+(+14% over `PQ2_0`), and it buys 1.26 GB of VRAM. Falsifier: delete the
+`#if !defined(GGML_USE_HIP)` at `vecdotq.cuh:807`/`:892`, rebuild, and run
+`bench/compare_bins.sh`. Overturned if `PTQ1_0` does not rise materially above
+32.4 tok/s.
+
+**7. `--kv-mean-center`, for quality at 262K, free at decode time.** The tool
+ships in the release (`llama-prism-b10685-7dffb15/llama-kv-mean-center`).
+q4_0 K is symmetric and zero-point-free, so a per-channel mean wastes range;
+subtracting it is exactly correctness-preserving in infinite precision because
+the `q·k̄` term is constant across a row and softmax is invariant. Requires
+`-ctk q4_0`, which is what 262K forces anyway. PrismML publish no measured
+gain for a trained model, so treat the magnitude as unknown.
+
+**8. Asymmetric K/V — REJECTED, MEASURED, and the "refused, not slow" framing
+is wrong.** `fattn.cu:442-446` does return `BEST_FATTN_KERNEL_NONE` when
+`K->type != V->type` unless `-DGGML_CUDA_FA_ALL_QUANTS=ON` is set, and the
+shipped binary compiles only four matched pairs (f16/f16, q4_0/q4_0, q8_0/q8_0,
+bf16/bf16). But it *was* built with the flag and measured: it fits at 262K and
+is **unusably slow** (`a15a239`, `bench/RESULTS.md:133`). Both facts are true;
+the guard explains why it looks unavailable by default, and the measurement
+explains why enabling it does not help.
+
+**9. Re-run the Vulkan head-to-head — DONE, IT CRASHES.** This was item 7 and
+is no longer open: the same-commit `-bin-ubuntu-vulkan-x64` release segfaults
+during model load (`llama-server` exit -11, log ends at `load_model`) against
+ROCm's 46.46 tok/s on the same config (`LEDGER.toml:532`, runs 144610/144632).
+The ternary symbols are present in `libggml-vulkan.so`, so it is not simply
+"cannot load a ternary model" -- a previous accidental invocation did reach
+`/health`. Worth exactly one retry on a newer Mesa/driver, not a project.
+Calibration for if it ever runs: a third-party RDNA4 measurement puts a
+well-tuned Vulkan GEMV at ~520 GB/s against ROCm's ~384 GB/s
+(`runaihome.com/blog/rdna4-vulkan-vs-rocm-local-llm-benchmark-2026/`) -- and
+our `PQ2_0` GEMV already exceeds the ROCm figure at ~450 GB/s.
+
+**10. The gfx1201 prefill regression.** Upstream issue #26220: after the
 rocWMMA FA removal the native MMA kernel is up to 2x slower for prompt
 processing at depth on gfx1201 (pp4096@d126976 measured -49.2%). Our binary
 has no rocWMMA symbols and does have `flash_attn_ext_mma_f16_case`, so we are
 on the native path. This is the most plausible explanation for our own prefill
 falling 1090 -> ~450 tok/s with depth, and the largest genuine kernel-level
-upside -- but also the most expensive to pursue.
+upside -- but also the most expensive to pursue. It is worth more than any
+GEMV work if prefill (not decode) is what an agent turn spends its time on,
+which item 3 above decides.
 
 **9. Rejected, with reasons.** LUT/table dequant (T-MAC, LUT-GEMM) is measured
 *slower* on GPU -- 2.34x/1.87x/1.75x longer than dequant kernels for

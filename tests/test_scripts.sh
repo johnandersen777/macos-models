@@ -144,6 +144,22 @@ check "the README documents -1 as the unrestricted value" \
 check "REASONING_BUDGET defaults to unset, not 0" \
     "1" "$(grep -c 'REASONING_BUDGET:-}' "$REPO_DIR/scripts/run_llamacpp.sh")"
 
+# The goal is pi at the FULL window, and an earlier draft of the plan wrote a
+# 64K target into AGENTS.md and into modelscope's INTENT_CTX while the launcher
+# shipped 262144 -- so the tooling spent a day reporting the correct default as
+# a "live contradiction". Assert the three agree.
+LAUNCH_CTX="$(grep -oE 'CTX_SIZE:-[0-9]+' "$REPO_DIR/scripts/run_llamacpp.sh" | head -1 | sed 's/.*:-//')"
+SY_CTX="$(grep -oE 'INTENT_CTX:-[0-9]+' "$REPO_DIR/scripts/modelscope" | head -1 | sed 's/.*:-//')"
+
+check "the launcher's default context is non-empty" \
+    "yes" "$([ -n "$LAUNCH_CTX" ] && echo yes || echo no)"
+
+check "modelscope's INTENT_CTX matches the launcher's default" \
+    "$LAUNCH_CTX" "$SY_CTX"
+
+check "AGENTS.md states the goal at that same context" \
+    "yes" "$(grep -q "CTX_SIZE=$LAUNCH_CTX" "$REPO_DIR/AGENTS.md" && echo yes || echo no)"
+
 echo
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
