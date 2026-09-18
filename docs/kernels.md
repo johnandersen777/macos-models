@@ -402,10 +402,105 @@ BENCH_BIN=./llama.cpp/build/bin/llama-server \
   python3 bench/bench.py --configs kv4 --ctx 32768 --prompts 8192,32768 --reps 3
 ```
 
+## Roadmap (from a literature + source review)
+
+Ranked by (expected gain x probability) / effort. Sources are worth reading
+before re-deriving any of this.
+
+**1. Speculative decoding is the only lever that gives a multiple, and it is a
+config change.** Every kernel item below is fighting for <=1.3x against a
+`bytes / bandwidth` bound: measured coalesced *read* on this card is ~590 GB/s
+(92% of the 640 nominal), and the GEMV already achieves roughly 440 of it. The
+only thing that changes the numerator is reading the 7.21 GB weights once for
+several tokens. ngram drafting needs no draft model and is reported at ~1.00x
+on prose but **1.87x on rewrites, 5.24x on JSON edits, 9.27x on near-copy
+bugfixes** -- which is most of what a coding agent does. Two important
+mechanics: `ncols_dst` above 6 hits a VGPR cliff (measured 223 and 233 VGPRs at
+7 and 8, with instruction counts *dropping*), so cap draft length at 6; and
+thinking mode turns a copy-heavy edit back into prose and destroys the gain,
+so this composes with the effort setting rather than replacing it.
+`bench/spec_bench.py` tests exactly this workload.
+
+**2. Confirm which flash-attention kernel each KV type actually runs.** This
+gates the central measurement above. The selector splits on quantisation: at
+batch 1, quantised K/V returns `VEC`, but *non-quantised* K/V returns `VEC`
+only when `!gqa_opt_applies` and otherwise falls through to `TILE`
+(`fattn.cu:519-533`, `:376-389`). If f16 lands on TILE and q4_0 on VEC, the
+"f16 is 65% faster" table compares two different kernels and part of the gap
+is kernel choice rather than the dequantise cost. Cheap to settle with a
+kernel-trace invocation count over a pure-decode window.
+
+**3. `expf` -> `exp2f` in the FA kernels.** There is no `exp2f` anywhere in
+this tree and there are five `expf` sites in `fattn-vec.cuh`, including one at
+the same cadence as the KQ dot (`:301`). Without `-ffast-math` that is the
+software exp path. Upstream PR #23441 made this exact change and measured
++4.9% pp512 on gfx1151. About ten lines.
+
+**4. Check whether checkpoint reuse actually fires.** `--ctx-checkpoints`
+(default 32), `--cache-ram` (default 8192) and `--cache-idle-slots` are already
+on by default here, so our `kv4-cache` config was nearly a no-op and has never
+been run. The live question is whether the *hybrid* path works: upstream fixes
+for a `pos_min` bug that makes the checkpoint search always fail (PRs #23121,
+#24797) are **not** in this fork. The fallback is safe but expensive -- a full
+re-prefill every turn. Distinguish by counting `restored context checkpoint`
+against `forcing full prompt re-processing` in the server log. Useful sizing
+fact: checkpoints store `PARTIAL_ONLY` state, i.e. the recurrent state only,
+~155 MiB each for this model -- not KV.
+
+**5. `--kv-mean-center`, for quality at 262K, free at decode time.** The tool
+ships in our install (`llama-kv-mean-center`). q4_0 K is symmetric and
+zero-point-free, so a per-channel mean wastes range; subtracting it is exactly
+correctness-preserving in infinite precision because the `q·k̄` term is
+constant across a row and softmax is invariant. Requires `-ctk q4_0`, which is
+what 262K forces anyway. PrismML publish no measured gain for a trained model,
+so treat the magnitude as unknown.
+
+**6. `-DGGML_CUDA_FA_ALL_QUANTS=ON` unlocks asymmetric K/V.** The earlier
+"asymmetric KV is 10x slower" finding is wrong in an important way: it is
+*refused*, not slow. `fattn.cu:442-446` returns `BEST_FATTN_KERNEL_NONE` when
+`K->type != V->type` unless that flag is set, so the model leaves the FA path
+entirely. Dumping our shipped binary confirms only four matched pairs are
+compiled (f16/f16, q4_0/q4_0, q8_0/q8_0, bf16/bf16). The flag is OFF by
+default. It does not rescue 262K (q8_0 K costs 4.3 GiB), but it makes
+`K=q8_0/V=q4_0` a supported option at <=131072.
+
+**7. Re-run the Vulkan head-to-head.** Same-commit Vulkan build, never
+benchmarked. Community RDNA4 data has Vulkan ahead on decode for a different
+model/quant (Llama-2-7B Q4_0: 137 vs 101 tok/s tg128), attributed to RDNA4
+running wave32. That may not transfer, but it is minutes to check with
+`BENCH_BIN=` and the existing harness.
+
+**8. The gfx1201 prefill regression.** Upstream issue #26220: after the
+rocWMMA FA removal the native MMA kernel is up to 2x slower for prompt
+processing at depth on gfx1201 (pp4096@d126976 measured -49.2%). Our binary
+has no rocWMMA symbols and does have `flash_attn_ext_mma_f16_case`, so we are
+on the native path. This is the most plausible explanation for our own prefill
+falling 1090 -> ~450 tok/s with depth, and the largest genuine kernel-level
+upside -- but also the most expensive to pursue.
+
+**9. Rejected, with reasons.** LUT/table dequant (T-MAC, LUT-GEMM) is measured
+*slower* on GPU -- 2.34x/1.87x/1.75x longer than dequant kernels for
+W4/W2/W1 on A100 -- because the trick is a register-file byte shuffle no GPU
+has; T-MAC is CPU-only. WMMA at M=1 wastes 15/16 of the tile, and `MMA_F16`
+sets `need_f16_K/V`, materialising an f16 copy of the whole KV cache per op
+(~17 GB at 262144), so it cannot serve the full-context goal.
+`GGML_HIP_MMQ_MFMA` is CDNA-only and inert here. Bit-plane popcount is not
+proposed by either BitNet paper (zero hits for popcount/xor/bitwise).
+`__builtin_prefetch` is a **no-op** on gfx1201 -- AMD prefetch needs
+`__builtin_amdgcn_flat_prefetch` and friends.
+
+**10. The honest framing.** Retrieval beats stuffing: Aider's PageRank repo-map
+reached 26.3% SWE-bench Lite with a ~1K-token map, and long-context quality
+degrades well before retrieval fails (RULER, NoLiMa, Chroma context-rot). The
+262K window is a capability to keep in reserve rather than the default for
+agent work -- capping it is a ~65% decode and ~2x prefill win for a config
+change, and it is also where quality is best.
+
 ## Rule for any change here
 
 Reach for the profiler before the editor. The two obvious-looking targets —
 "RDNA4 is unsupported" and "quantised KV dequant is slow" — were respectively
-wrong and untested. Record before/after with the same harness invocation, and
-keep the `-fa on` requirement in mind: a change that silently disables flash
-attention will look fast and produce wrong output.
+wrong and untested, and the one change actually attempted (nwarps=8) was
+reverted after it measured 8.6% slower. Record before/after with the same
+harness invocation, and keep the `-fa on` requirement in mind: a change that
+silently disables flash attention will look fast and produce wrong output.
