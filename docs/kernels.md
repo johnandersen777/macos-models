@@ -143,10 +143,21 @@ Prism types, and the fork tunes them explicitly for NVIDIA
 having no AMD equivalent anywhere. Their `vec_dot` is the same shape as Q4_0's,
 so the reasoning behind the 8-warp list applies unchanged.
 
+The fork agrees these types need latency hiding, and only did it for NVIDIA.
+The GB10 path (`mmvq.cu:670-700`) prefetches a K iteration ahead with the
+comment *"These packed AoS formats are scoreboard-latency bound on GB10"* —
+and it is guarded `#if defined(__CUDA_ARCH__) && !defined(GGML_USE_HIP)`, so
+AMD never gets it. On RDNA4 the same latency-bound format runs at one warp per
+block, i.e. with the least parallelism available to hide that latency.
+
 Patch: `rdna4-prism-mmvq-nwarps` in the fork clone
 (`/home/johnandersen777/src/prism-llama-src`), one added case list in
 `calc_nwarps`. Decode GEMV is ~70% of time at low depth, so this is the
-highest-leverage kernel change identified so far.
+highest-leverage kernel change identified so far. If it lands, the natural
+follow-up is an AMD equivalent of the GB10 prefetch.
+
+Measured against the prebuilt release binary; the build and the numbers decide
+whether it stays.
 
 ### The change to try
 
