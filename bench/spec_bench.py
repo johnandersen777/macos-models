@@ -42,6 +42,7 @@ from llamacpp import (  # noqa: E402
 )
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # A file long enough to give the drafter real n-grams to match, and shaped like
 # the code a refactor would actually touch.
@@ -150,6 +151,29 @@ SPEC_FLAGS = {
     "ngram-map-k4v-m16": [
         "--spec-type", "ngram-map-k4v", "--spec-ngram-map-k4v-size-m", "16",
     ],
+    # Draft-model arms. "@DRAFT@" is substituted with --draft at launch time.
+    #
+    # These are the interesting ones for reasoning-on, where ngram drafting is
+    # neutral: ngram needs repeated text in context to copy from, while a
+    # trained drafter predicts plausible continuations of NOVEL text, which is
+    # what thinking produces. So unlike the ngram arms, these have a mechanism
+    # that could survive reasoning being on.
+    #
+    # --spec-draft-n-max is clamped to the draft's trained block size (4 here,
+    # from dspark.dspark.block_size in the drafter GGUF).
+    "dspark": ["--spec-type", "draft-dspark", "--spec-draft-n-max", "4", "-md", "@DRAFT@"],
+    "dspark-n2": ["--spec-type", "draft-dspark", "--spec-draft-n-max", "2", "-md", "@DRAFT@"],
+    "dspark-n1": ["--spec-type", "draft-dspark", "--spec-draft-n-max", "1", "-md", "@DRAFT@"],
+    # NOT "--spec-draft-conf-min": the fork's docs/speculative.md:139 documents a
+    # conf-min flag that truncates a drafted block at the first position whose
+    # predicted acceptance falls below P, but that flag does not exist in this
+    # fork's arg.cpp -- the doc and the binary have drifted. The closest real
+    # flag is --spec-draft-p-min ("minimum speculative decoding probability"),
+    # which is a different thing, so this arm tests p-min and is named for it.
+    "dspark-pmin": [
+        "--spec-type", "draft-dspark", "--spec-draft-n-max", "4",
+        "--spec-draft-p-min", "0.5", "-md", "@DRAFT@",
+    ],
 }
 
 # llama.cpp logs draft/accept counts per slot; the exact wording moves between
@@ -230,6 +254,12 @@ def main(argv: list[str] | None = None) -> int:
         default="off",
         help="reasoning mode; off is the case where ngram drafting can pay",
     )
+    parser.add_argument(
+        "--draft",
+        default=str(REPO_ROOT / "models" / "Ternary-Bonsai-27B-dspark-Q4_1-retagged.gguf"),
+        help="draft model for arms that need one; see scripts/patch_dspark_gguf.py "
+             "for why the retagged file exists",
+    )
     parser.add_argument("--health-timeout", type=float, default=180.0)
     parser.add_argument("--timeout", type=float, default=600.0)
     args = parser.parse_args(argv)
@@ -248,7 +278,17 @@ def main(argv: list[str] | None = None) -> int:
         # --jinja: this has to go through the model's chat template, which is
         # how an agent actually calls it. Raw /completion on this reasoning
         # model emits EOS almost immediately.
-        flags = [*cfg.resolve(args.config), "--jinja", *SPEC_FLAGS[spec], "-c", str(args.ctx)]
+        # Substitute the draft path, and refuse an arm that wants one we do not
+        # have -- launching without -md would silently measure the no-draft case
+        # and report it as the dspark result.
+        spec_flags = SPEC_FLAGS[spec]
+        if "@DRAFT@" in spec_flags:
+            if not Path(args.draft).exists():
+                print(f"arm {spec!r} needs a draft model but {args.draft} is missing;"
+                      " see scripts/patch_dspark_gguf.py", file=sys.stderr)
+                return 2
+            spec_flags = [args.draft if f == "@DRAFT@" else f for f in spec_flags]
+        flags = [*cfg.resolve(args.config), "--jinja", *spec_flags, "-c", str(args.ctx)]
         log = RESULTS_DIR / f"spec-{args.config}-{spec}.log"
         server = Server(binary=args.binary, model=args.model, flags=flags, log_path=log)
         print(f"\n  spec={spec} ...", flush=True)

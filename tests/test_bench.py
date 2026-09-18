@@ -713,19 +713,35 @@ class TestSpeculationArms:
             assert flags[:1] == ["--spec-type"], f"{name} does not set --spec-type"
             assert len(flags) % 2 == 0, f"{name} has a dangling flag: {flags}"
             for flag, value in zip(flags[::2], flags[1::2]):
-                assert flag.startswith("--"), f"{name}: {flag!r} is not a flag"
-                assert value and not value.startswith("--"), (
+                # "-md" is a short alias and is as valid as "--model-draft".
+                assert flag.startswith("-"), f"{name}: {flag!r} is not a flag"
+                assert value and not value.startswith("-"), (
                     f"{name}: {flag} has no value (got {value!r})"
                 )
 
-    def test_no_arm_reaches_for_the_draft_model_flag(self) -> None:
+    def test_the_draft_model_flag_is_used_only_where_it_does_something(self) -> None:
         # --spec-draft-n-max is for draft *models*. For the ngram types the
-        # draft length is size_m (common/speculative.cpp:3047-3048), so this
-        # flag would silently change nothing -- which is how the surface went
-        # unvaried through every measurement in bench/RESULTS.md.
+        # draft length is size_m (common/speculative.cpp:3047-3048), so the flag
+        # silently changes nothing there -- which is how the ngram surface went
+        # unvaried through every measurement in bench/RESULTS.md. The rule is
+        # therefore directional, not "never use it": absent on every ngram arm,
+        # and pinned on every arm that carries a draft model, because there the
+        # flag IS the draft length.
         for name, flags in spec_bench.SPEC_FLAGS.items():
-            assert "--spec-draft-n-max" not in flags, name
-            assert "--spec-draft-n-min" not in flags, name
+            pairs = list(zip(flags[::2], flags[1::2]))
+            spec_types = [v for f, v in pairs if f == "--spec-type"]
+            is_ngram = any(v.startswith("ngram-") for v in spec_types)
+            carries_model = "@DRAFT@" in flags
+            if is_ngram:
+                assert "--spec-draft-n-max" not in flags, (
+                    f"{name} is an ngram arm; --spec-draft-n-max does nothing there"
+                )
+                assert "--spec-draft-n-min" not in flags, name
+            if carries_model:
+                assert "--spec-draft-n-max" in flags, (
+                    f"{name} carries a draft model but does not pin its draft length"
+                )
+                assert "--spec-type" in flags, name
 
     def test_arm_names_survive_the_runs_list(self) -> None:
         # --runs is a comma-separated list and main() rejects unknown names, so
@@ -753,9 +769,21 @@ class TestSpeculationArms:
             )
         # Options are registered as {"--flag"} or {"--flag", "--alias"} in
         # add_opt(common_arg(...)) calls; match the quoted spellings.
-        registered = set(re.findall(r'"(--[a-z0-9-]+)"', arg_cpp.read_text()))
-        wanted = {flag for flags in spec_bench.SPEC_FLAGS.values() for flag in flags[::2]}
-        missing = sorted(wanted - registered)
+        source = arg_cpp.read_text()
+        registered = set(re.findall(r'"(--[a-z0-9-]+)"', source))
+        # "@DRAFT@" is a value supplied at launch, not a flag to look up.
+        wanted = {
+            flag
+            for flags in spec_bench.SPEC_FLAGS.values()
+            for flag in flags[::2]
+            if flag != "@DRAFT@"
+        }
+        # Short aliases are registered as {"-md", "--model-draft"}, so the long
+        # spelling is in `registered`; check the short one appears quoted.
+        missing = sorted(
+            f for f in wanted
+            if f not in (registered if f.startswith("--") else set(re.findall(r'"(-[a-z]+)"', source)))
+        )
         assert not missing, f"flags absent from {arg_cpp}: {missing}"
 
     def test_arm_type_names_exist_in_the_fork(self) -> None:
