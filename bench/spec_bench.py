@@ -167,6 +167,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ctx", type=int, default=32768)
     parser.add_argument("--runs", default="none,ngram-mod")
     parser.add_argument("--n-predict", type=int, default=400)
+    parser.add_argument(
+        "--thinking",
+        choices=["off", "on"],
+        default="off",
+        help="reasoning mode; off is the case where ngram drafting can pay",
+    )
     parser.add_argument("--health-timeout", type=float, default=180.0)
     parser.add_argument("--timeout", type=float, default=600.0)
     args = parser.parse_args(argv)
@@ -207,6 +213,13 @@ def main(argv: list[str] | None = None) -> int:
                 "messages": [{"role": "user", "content": PROMPT.format(module=MODULE)}],
                 "max_tokens": args.n_predict,
                 "temperature": 0.0,
+                # Thinking off, deliberately. This benchmark is about
+                # copy-heavy *output*, and Bonsai reasons by default: the first
+                # run spent all 400 tokens thinking and returned empty content,
+                # so the copied-code workload being measured never happened.
+                # ngram drafting matches generated text against the context, so
+                # reasoning prose is precisely the case where it cannot pay.
+                "chat_template_kwargs": {"enable_thinking": args.thinking == "on"},
             }
             req = urllib.request.Request(
                 client.base + "/v1/chat/completions",
