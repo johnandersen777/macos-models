@@ -206,7 +206,8 @@ any `decode-summary.txt`, tile calls must equal `16 x ceil(n_kv_filled / ub)`;
 anything more means decode is on the tile kernel, anything less means part of
 the fill is missing from the trace.
 
-Falsifier for this whole file: re-run the decode profile with `-n 0` added so
-the trace contains no decode at all. If `flash_attn_ext_vec` still appears with
-thousands of calls, the vec kernel is not decode-only and this decomposition is
-wrong.
+Falsifier for this whole file: read `fill-summary.txt`, the new fill-dominant
+phase (`-n 1`, not `-n 0` — with `-p 0 -n 0` llama-bench has no test case and
+exits without touching the GPU, recording nothing). If `flash_attn_ext_vec`
+still appears there with thousands of calls, the vec kernel is not decode-only
+and this decomposition is wrong.

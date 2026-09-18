@@ -123,14 +123,18 @@ DEPTH="${DEPTH:-32768}"
 if ! run_phase prefill -p 512 -n 0 "${COMMON[@]}" 2>&1 | tee "$OUT/prefill-summary.txt"; then
     echo "prefill phase failed" >&2
 fi
-# The depth fill, with no decode after it. llama-bench's `-d` fills the cache
-# *before* timing, but the fill is still 58.6% of the dispatches in the trace
-# (docs/decode-budget.md:8), which is why the decode decomposition had to be
-# done by hand. Subtracting this phase from `decode` leaves decode and only
-# decode. `-n 0` also doubles as the falsifier for that file: if the vec
-# attention kernel still appears here with thousands of calls, it is not
-# decode-only and the decomposition is wrong.
-if ! run_phase fill -p 0 -n 0 -d "$DEPTH" "${COMMON[@]}" 2>&1 | tee "$OUT/fill-summary.txt"; then
+# The depth fill, with as little decode after it as llama-bench can express.
+# llama-bench's `-d` fills the cache *before* timing, but the fill is still
+# 58.6% of the dispatches in the trace (docs/decode-budget.md:8), which is why
+# the decode decomposition had to be done by hand. Subtracting this phase from
+# `decode` leaves decode and only decode.
+#
+# `-n 1`, not `-n 0`: with both `-p 0` and `-n 0` llama-bench has no test case
+# at all and exits without touching the GPU, so rocprofv3 records nothing.
+# (docs/decode-budget.md's falsifier said "re-run the decode profile with -n 0"
+# for the same reason, and was unrunnable as written.) One decode step against
+# ~32768 fill steps is a fill-only trace for every purpose we read it for.
+if ! run_phase fill -p 0 -n 1 -d "$DEPTH" "${COMMON[@]}" 2>&1 | tee "$OUT/fill-summary.txt"; then
     echo "fill phase failed" >&2
 fi
 if ! run_phase decode -p 0 -n 128 -d "$DEPTH" "${COMMON[@]}" 2>&1 | tee "$OUT/decode-summary.txt"; then
