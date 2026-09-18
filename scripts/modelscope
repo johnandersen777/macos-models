@@ -1,0 +1,407 @@
+#!/usr/bin/env bash
+# modelscope — the tuning loop's dispatcher: where are we, A/B a change, and did
+# it actually replicate.
+#
+#   ./scripts/modelscope status                 roofline fraction, gap, servers
+#   ./scripts/modelscope ab A B [bench args]    A/B two llama-server builds
+#   ./scripts/modelscope replicate A B [args]   run it again, judge both pairs
+#
+# `status` is read-only: it starts nothing, allocates no VRAM, and only reads
+# /props from a server that is already up. With none up it says so. It
+# classifies processes by configuration rather than calling every llama-server
+# "stray", because the production model on :12434 must survive a naive sweep.
+#
+# `ab` reports a pair. It never refuses one: a refusal rule would have
+# suppressed the second pair that makes this repo's strongest result credible.
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_DIR"
+# shellcheck source=lib/backend.sh
+. "$REPO_DIR/scripts/lib/backend.sh"
+
+PORT="${LLAMACPP_PORT:-12434}"         # run_llamacpp.sh:55 (8080 is the embed server)
+RESULTS="$REPO_DIR/bench/results"
+PAIRS="$RESULTS/pairs.jsonl"
+
+# Roofline inputs. Bytes come off the shipped pack on disk; these three are
+# documented measurements rather than guesses, and every one is overridable.
+DECODE_TOK_S="${DECODE_TOK_S:-44.1}"   # bench/RESULTS.md:19 (measured reasoning OFF)
+NOMINAL_GBS="${NOMINAL_GBS:-640}"      # RX 9070 XT peak
+READ_GBS="${READ_GBS:-590}"            # measured coalesced read, docs/kernels.md:410
+TARGET_PCT="${TARGET_PCT:-90}"         # the plan's target fraction is still open
+SHIPPED_CTX="${SHIPPED_CTX:-262144}"   # run_llamacpp.sh:56
+INTENT_CTX="${INTENT_CTX:-65536}"      # production intent
+
+usage() {
+    cat >&2 <<'EOF'
+usage: modelscope <command> [args]
+
+  status                    roofline fraction, gap to target, classify servers
+  ab A B [bench args...]    A/B two llama-server builds (wraps compare_bins.sh)
+  replicate A B [args...]   run the same A/B again and judge the two pairs
+
+A and B are llama-server binaries; extra args go to bench.py. Both comparisons
+take minutes, not seconds -- run them in the background, never in the
+foreground of an agent turn.
+
+A pair is always recorded, even below the MDE. To promote provisional ->
+settled you need a `replicate` that agrees, not a refusal.
+EOF
+}
+
+# ---------------------------------------------------------------- status ----
+
+roofline() {
+    local model bytes
+    model="$(ls models/*"$DEFAULT_QUANT"*.gguf 2>/dev/null | head -1)"
+    if [ -n "$model" ]; then
+        bytes="$(stat -c %s "$model")"
+        model="$(basename "$model")"
+    else
+        # Nothing downloaded: fall back to the documented pack size so the
+        # fraction is still roughly right, and say so.
+        bytes="7206168928"
+        model="(no pack in ./models; assumed PQ2_0)"
+    fi
+    python3 - "$model" "$bytes" "$DECODE_TOK_S" "$NOMINAL_GBS" "$READ_GBS" \
+        "$TARGET_PCT" "$(resolve_kv_type "$SHIPPED_CTX")" "$(resolve_kv_type "$INTENT_CTX")" \
+        "$SHIPPED_CTX" "$INTENT_CTX" <<'PY'
+import sys
+
+model, bytes_, tok_s, nominal, read, target = sys.argv[1:7]
+shipped_kv, intent_kv, shipped_ctx, intent_ctx = sys.argv[7:11]
+gb = int(bytes_) / 1e9
+rate = float(tok_s)
+gbs = gb * rate
+n, r, t = float(nominal), float(read), float(target) / 100.0
+
+print(f"roofline   model    {model}  {gb:.3f} GB")
+print(f"           decode   {rate:g} tok/s   (reasoning OFF -- provisional for the shipped config)")
+print(f"           floor    {gb:.3f} GB x {rate:g} tok/s = {gbs:.0f} GB/s")
+print(f"           ratio    {gbs / n * 100:.1f}% of {n:.0f} GB/s nominal"
+      f"  ({gbs / r * 100:.1f}% of the {r:.0f} GB/s measured read ceiling)")
+need = n * t
+print(f"           target   {target}% = {need:.0f} GB/s = {need / gb:.1f} tok/s"
+      f"  gap {need - gbs:+.0f} GB/s ({(need - gbs) / gb:+.1f} tok/s)")
+print(f"           shipped  CTX_SIZE={shipped_ctx} (run_llamacpp.sh:56) -> KV {shipped_kv}")
+print(f"           intent   CTX_SIZE={intent_ctx} -> KV {intent_kv}"
+      f"   (contradiction is live, not settled)")
+PY
+}
+
+# Ask the server on one port about itself. Reads only; never posts.
+props_of() {
+    local port="$1" body
+    if [ "$port" = "?" ]; then
+        echo "(no --port in argv)"
+        return
+    fi
+    body="$(timeout 3 curl -sf -m 3 "http://127.0.0.1:$port/props" 2>/dev/null || true)"
+    if [ -z "$body" ]; then
+        echo ":$port no /props answer (port closed, or still loading)"
+        return
+    fi
+    printf '%s' "$body" | python3 -c '
+import json, sys
+try:
+    props = json.load(sys.stdin)
+except ValueError:
+    print(sys.argv[1] + " /props did not parse")
+    raise SystemExit
+params = (props.get("default_generation_settings") or {}).get("params") or {}
+ctx = props.get("n_ctx") or params.get("n_ctx") or "?"
+model = str(props.get("model_path") or "?").rsplit("/", 1)[-1]
+print(f":{sys.argv[1]} {model} n_ctx={ctx}")
+' "$port"
+}
+
+# Label by configuration, never by "a llama-server exists".
+#
+#   embedding     llama-embed.service on :8080, unrelated to this loop
+#   production    the launcher's own shape (--port $PORT, or -a/--alias):
+#                 THIS IS THE USER'S MODEL
+#   harness       bench/llamacpp.py's shape: find_free_port(18100, 18300) plus
+#                 BASE's --no-warmup (bench/configs.py:34)
+#   unclassified  not a pattern this tool knows; report, change nothing
+#
+# "Stray" is never returned here -- it is reserved for an idle harness process,
+# which is the shape the 12.9 GB testing orphan had.
+classify() {
+    local cmd="$1" port="$2"
+    case "$cmd" in
+        *--embedding*|*--pooling*) echo embedding; return ;;
+    esac
+    if [ "$port" = "$PORT" ] || printf '%s\n' "$cmd" | grep -qE -- ' (--alias|-a) '; then
+        echo production
+        return
+    fi
+    if printf '%s\n' "$cmd" | grep -q -- '--no-warmup' \
+        || printf '%s\n' "$cmd" | grep -q -- ' --model ' \
+        || { [ "$port" != "?" ] && [ "$port" -ge 18100 ] && [ "$port" -le 18300 ]; }; then
+        echo harness
+        return
+    fi
+    echo unclassified
+}
+
+elapsed() {
+    local s="$1"
+    if [ "$s" -ge 3600 ]; then echo "$((s / 3600))h$((s % 3600 / 60))m"
+    elif [ "$s" -ge 60 ]; then echo "$((s / 60))m$((s % 60))s"
+    else echo "${s}s"; fi
+}
+
+report_server() {
+    local pid="$1" etimes="$2" pcpu="$3" cmd="$4" port class advice
+
+    port="$(printf '%s\n' "$cmd" | grep -oE -- '--port[= ]+[0-9]+' | grep -oE '[0-9]+$' | head -1 || true)"
+    [ -n "$port" ] || port="?"
+    class="$(classify "$cmd" "$port")"
+
+    case "$class" in
+        harness)
+            if [ "${pcpu%.*}" -ge 5 ]; then
+                class="harness(busy)"
+                advice="a bench run is in flight (or another agent's). Do not kill."
+            elif [ "$etimes" -ge 900 ]; then
+                class="stray"
+                advice="idle harness orphan, the shape that held 12.9 GB. Reap by pidfile; confirm with the user first."
+            else
+                class="harness(idle)"
+                advice="younger than 15 min; treat as in flight until proven otherwise. Do not kill."
+            fi
+            ;;
+        production)   advice="the launcher's own config = the USER'S MODEL. Do not kill." ;;
+        embedding)    advice="systemd llama-embed.service (:8080); unrelated to this loop." ;;
+        *)            advice="no known pattern. Report it; change nothing." ;;
+    esac
+
+    printf '           pid %-7s %-8s cpu %-6s %-15s %s\n' \
+        "$pid" "$(elapsed "$etimes")" "$pcpu" "$class" "$(props_of "$port")"
+    printf '             -> %s\n' "$advice"
+}
+
+servers() {
+    local found=0 pid etimes pcpu cmd
+    echo "servers    production port :$PORT; harness ports 18100-18300"
+    # ps only -- no lsof, and nothing is signalled.
+    while read -r pid etimes pcpu cmd; do
+        [ -n "${pid:-}" ] || continue
+        found=1
+        report_server "$pid" "$etimes" "$pcpu" "$cmd"
+    done < <(ps -eo pid=,etimes=,pcpu=,args= | grep '[l]lama-server' || true)
+    if [ "$found" -eq 0 ]; then
+        echo "           no llama-server running -- nothing to classify."
+        echo "           (an absent production server is not a stray hunt: :$PORT is simply down.)"
+    fi
+}
+
+cmd_status() {
+    roofline
+    echo
+    servers
+}
+
+# ------------------------------------------------------------- ab / ---- ----
+
+pair_key() {
+    printf '%s | %s | %s' "$(realpath "$1")" "$(realpath "$2")" "${*:3}"
+}
+
+# Two newest run-*.json written since the marker, in chronological order:
+# compare_bins.sh runs baseline first (bench/compare_bins.sh:57), so [1] is the
+# baseline arm and [2] the patched one.
+compare() {
+    local marker
+    marker="$(mktemp)"
+    "$REPO_DIR/bench/compare_bins.sh" "$@" >&2
+    find "$RESULTS" -maxdepth 1 -name 'run-*.json' -newer "$marker" -printf '%T@ %p\n' \
+        | sort -n | awk '{print $2}' | tail -2
+    rm -f "$marker"
+}
+
+# $1 base json, $2 patch json, $3 record path, $4 key.
+# Prints the table and appends the record. Reports; never refuses.
+judge() {
+    python3 - "$1" "$2" "$3" "$4" <<'PY'
+import json
+import sys
+import time
+
+def load(path):
+    with open(path) as handle:
+        data = json.load(handle)
+    return {
+        m["actual_prompt_tokens"]: m
+        for run in data.get("runs", [])
+        for m in run.get("measurements", [])
+        if m.get("ok")
+    }
+
+base, patch = load(sys.argv[1]), load(sys.argv[2])
+if not base or not patch:
+    print("could not load both result sets; see bench/results/")
+    raise SystemExit(1)
+
+
+def spread(point):
+    """n, MDE and where the MDE came from, for one arm.
+
+    Current runs carry n_reps/mde_pct (bench/bench.py:86-89). Files written
+    before that landed do not, and reporting MDE 0 for them would let a
+    single-rep run pass any gate -- so fall back to the harness's own
+    assumed-CV formula (bench/llamacpp.py:97, :128).
+    """
+    n = point.get("n_reps") or point.get("reps") or 1
+    mde = point.get("mde_pct") or 0.0
+    if mde:
+        return n, float(mde), False
+    return n, 2.8 * 0.9 * (2.0 / n) ** 0.5, True
+
+
+print(f"{'prompt tok':>11}{'base TG':>10}{'patch TG':>10}{'delta':>9}{'MDE':>8}  verdict")
+points = {}
+for tokens in sorted(set(base) & set(patch)):
+    b, p = base[tokens], patch[tokens]
+    bt, pt = b.get("tg_tokens_per_second"), p.get("tg_tokens_per_second")
+    if not bt or not pt:
+        continue
+    delta = (pt - bt) / bt * 100.0
+    nb, mb, assumed_b = spread(b)
+    np_, mp, assumed_p = spread(p)
+    n = min(nb, np_)
+    mde = max(mb, mp)
+    assumed = assumed_b or assumed_p
+    if n < 2:
+        verdict = f"PROVISIONAL (n={n:g}; one rep cannot resolve this)"
+    elif abs(delta) <= mde:
+        verdict = "PROVISIONAL (below MDE)"
+    else:
+        verdict = "SETTLED-CANDIDATE (above MDE; needs a replicate)"
+    if assumed:
+        verdict += "  [MDE from assumed CV]"
+    points[str(tokens)] = {"base": bt, "patch": pt, "delta_pct": round(delta, 2),
+                           "mde_pct": round(mde, 2), "n": n, "verdict": verdict}
+    print(f"{tokens:>11}{bt:>10.1f}{pt:>10.1f}{delta:>+8.1f}%{mde:>7.1f}%  {verdict}")
+
+print()
+print("recorded -- modelscope reports a pair, it never refuses one. Promotion to")
+print("settled needs a `replicate` that agrees, not a gate here.")
+
+record = {
+    "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    "key": sys.argv[4],
+    "baseline": sys.argv[1],
+    "patched": sys.argv[2],
+    "points": points,
+}
+with open(sys.argv[3], "a") as handle:
+    handle.write(json.dumps(record) + "\n")
+PY
+}
+
+# Newest record for a key, or nothing.
+last_record() {
+    [ -f "$PAIRS" ] || return 0
+    python3 - "$PAIRS" "$1" <<'PY'
+import json
+import sys
+
+found = None
+with open(sys.argv[1]) as handle:
+    for line in handle:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if record.get("key") == sys.argv[2]:
+            found = record
+if found:
+    print(json.dumps(found))
+PY
+}
+
+# Judge two pairs for concordance at the lowest shared prompt size -- the
+# closest thing to a pure-decode number, and the one the headline quotes.
+concordance() {
+    python3 - "$1" "$2" <<'PY'
+import json
+import sys
+
+def point(record):
+    points = record.get("points") or {}
+    if not points:
+        return None
+    return points[sorted(points, key=int)[0]]
+
+first, second = point(json.loads(sys.argv[1])), point(json.loads(sys.argv[2]))
+if not first or not second:
+    print("replication  one pair had no usable point; nothing to compare")
+    raise SystemExit
+
+a, b = first["delta_pct"], second["delta_pct"]
+above = abs(a) > first["mde_pct"] and abs(b) > second["mde_pct"]
+print(f"replication  pair 1 {a:+.2f}% (MDE {first['mde_pct']:.1f}%)   "
+      f"pair 2 {b:+.2f}% (MDE {second['mde_pct']:.1f}%)")
+
+if a * b < 0:
+    print("             NOT CONCORDANT: opposite signs. One pair is wrong, or the")
+    print("             effect is order-dependent -- compare_bins.sh always runs")
+    print("             baseline first (:57), so alternate the order and re-run.")
+elif above:
+    print("             SETTLED: two concordant pairs above the MDE. Record it with")
+    print("             raw_run_ids for both pairs.")
+elif abs(a) <= first["mde_pct"] and abs(b) <= second["mde_pct"]:
+    print("             still PROVISIONAL: the effect is smaller than this harness can")
+    print("             resolve. Raise --reps; more pairs will not help.")
+else:
+    print("             MARGINAL: one pair cleared the MDE, one did not. Provisional.")
+PY
+}
+
+run_pair() {
+    local key="$1"; shift
+    local pair base_json patch_json
+    pair="$(compare "$@")"
+    base_json="$(printf '%s\n' "$pair" | sed -n 1p)"
+    patch_json="$(printf '%s\n' "$pair" | sed -n 2p)"
+    if [ -z "$base_json" ] || [ -z "$patch_json" ]; then
+        echo "modelscope: both arms did not write a run-*.json; nothing to judge." >&2
+        echo "            partial results, if any, are in $RESULTS" >&2
+        exit 1
+    fi
+    judge "$base_json" "$patch_json" "$PAIRS" "$key"
+    printf '%s\n%s\n' "$base_json" "$patch_json"
+}
+
+cmd_ab() {
+    [ $# -ge 2 ] || { usage; exit 1; }
+    run_pair "$(pair_key "$@")" "$@"
+}
+
+cmd_replicate() {
+    [ $# -ge 2 ] || { usage; exit 1; }
+    local key prev
+    key="$(pair_key "$@")"
+    prev="$(last_record "$key")"
+    if [ -z "$prev" ]; then
+        echo "replicate: no earlier pair for this comparison; recording this as the first." >&2
+    fi
+    run_pair "$key" "$@"
+    if [ -n "$prev" ]; then
+        concordance "$prev" "$(last_record "$key")"
+    fi
+}
+
+case "${1:-}" in
+    status)    cmd_status ;;
+    ab)        shift; cmd_ab "$@" ;;
+    replicate) shift; cmd_replicate "$@" ;;
+    -h|--help|help) usage ;;
+    "")        usage; exit 1 ;;
+    *)         echo "modelscope: unknown command '$1'" >&2; usage; exit 1 ;;
+esac
