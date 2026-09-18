@@ -74,8 +74,6 @@ ARGS=(
     # One slot: -c is the *total* context, so extra slots would split the
     # 262K window rather than add to it. A single agent needs one slot.
     -np 1
-    # Offline, single-user server: skip the CORS proxy and built-in tools.
-    --no-agent
 )
 
 # GPU flags (-fa on, -np, device selection) then the layer count.
@@ -92,7 +90,12 @@ if [ -n "$KV_TYPE" ] && [ "$KV_TYPE" != "f16" ]; then
 fi
 
 # Render the GGUF's embedded chat template (tools, thinking) rather than the
-# built-in one — required for agent use.
+# built-in one — required for agent use. This is what makes
+# /v1/chat/completions accept the standard OpenAI `tools` array.
+#
+# Deliberately NOT passing --no-agent, matching PrismML's own run scripts: it
+# gates the server's built-in agent tooling, and this server only ever binds
+# loopback, so there is nothing to gain by risking the tool-call path.
 ARGS+=(--jinja)
 
 if [ "$THINKING" = "off" ]; then
