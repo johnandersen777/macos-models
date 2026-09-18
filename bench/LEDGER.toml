@@ -523,3 +523,26 @@ raw_run_ids = ["run-20260918-124643", "spec-20260918-140839", "spec-20260918-140
 doc_evidence = "commit fbb6410 (fix the measurement layer), tests/test_bench.py:206, bench/spec_bench.py:244"
 build = "pre-fix harness; local build prism-llama-src/build/bin/llama-server"
 date = "2026-09-18"
+
+# ---------------------------------------------------------------------------
+# Backends other than ROCm.
+# ---------------------------------------------------------------------------
+
+[[finding]]
+id = "vulkan-backend-segfaults"
+status = "rejected"
+verdict = "rejected"
+claim_kind = "effect"
+observation = "the same-commit Vulkan release segfaults during model load (llama-server exited with code -11, log ends at load_model); ROCm served the identical config at 46.46 tok/s"
+mechanism = "unknown, and deliberately not guessed. The crash is in the Vulkan backend's model-load path for a Prism-private quant type (PQ2_0, ggml type 142) that upstream ggml has no kernels for. libggml-vulkan.so does contain ~295 pq2_0/ptq1_0 symbol references, so the kernels exist; whatever fails is downstream of that. A previous accidental invocation of the same binary DID reach /health before /props answered 503, so the failure is not simply 'cannot load a ternary model' -- it is intermittent or config-dependent, and that is worth knowing before anyone retries it."
+workload_class = "engine-load"
+why_tempting = "Community RDNA4 data has Vulkan ahead of HIP on decode (a 9070 XT Llama-2-7B Q4_0 report: 137 vs 101 tok/s tg128), attributed to RDNA4 running wave32 while HIP was tuned for wave64. The binary was already downloaded and the harness takes a different binary via BENCH_BIN in one word, so it looked like a free shot at a large win rather than a project. Worth re-checking on a newer Mesa/driver -- the runtime record bench/env_record.py now captures is what would make that check meaningful."
+falsifier = "BENCH_BIN=/home/johnandersen777/prism-llama.cpp/vulkan/llama-server python3 bench/bench.py --configs kv16 --ctx 32768 --prompts 8192 --reps 1"
+falsifier_rationale = "This is the falsifier rather than the replication because the claim is 'the Vulkan backend cannot serve this model', and it only takes one successful load to overturn. The recorded run used compare_bins.sh, which runs the baseline first and so cannot by itself distinguish a Vulkan-side crash from an order effect. A single direct load, with a newer driver, is the cheapest thing that would reopen this."
+falsifier_parser = "bench.py"
+replication_cmd = "./bench/compare_bins.sh /home/johnandersen777/prism-llama.cpp/rocm/llama-prism-b10685-7dffb15/llama-server /home/johnandersen777/prism-llama.cpp/vulkan/llama-server"
+replication_parser = "compare_bins.sh"
+raw_run_ids = ["run-20260918-144610", "run-20260918-144632"]
+doc_evidence = "bench/RESULTS.md 'Things that did not work out' (Vulkan entry), docs/kernels.md:467 (roadmap item 7)"
+build = "llama-prism-b10685-7dffb15 release, both the ROCm and the -bin-ubuntu-vulkan-x64 asset; models/Ternary-Bonsai-2-27B-PQ2_0.gguf"
+date = "2026-09-18"

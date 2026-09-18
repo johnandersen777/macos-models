@@ -211,10 +211,14 @@ third-party, unreferenced by PrismML, and not used here.
 not transfer to RDNA4, and `PQ2_0` also processes prompts ~2x faster. The
 1-bit pack remains a VRAM fallback, not the fast pick.
 
-**A Vulkan build exists and runs** (`-bin-ubuntu-vulkan-x64`, same commit, with
-ternary kernels present) but has not been benchmarked head-to-head. On AMD
-APUs PrismML's own community benchmarks show Vulkan winning decode while ROCm
-wins prefill; whether that holds on RDNA4 is untested.
+**A Vulkan build exists but crashes.** The same-commit `-bin-ubuntu-vulkan-x64`
+release (ternary kernels present) was expected to be competitive — community
+RDNA4 data has Vulkan ahead on decode, attributed to RDNA4 running wave32 while
+HIP was tuned for wave64. It does not survive contact: it **segfaults during
+model load** (`llama-server exited with code -11`, log ends at `load_model`),
+against ROCm's 46.46 tok/s on the same config. Cross-backend comparison run with
+`bench/compare_bins.sh`; the runtime record that would let someone re-check this
+on a newer driver is now captured by `bench/env_record.py`.
 
 ## Thinking control is the biggest practical lever
 
