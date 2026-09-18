@@ -1,21 +1,35 @@
 # Agent guide — making Ternary-Bonsai faster on this box
 
-Routing, not a manual. Goal: **raise tok/s on a real `pi` edit turn at
-`CTX_SIZE=65536` with reasoning ON**, measured by `examples/pi-sdk/bench_pi.ts`.
-Reasoning-off results are controls, never headlines.
+Routing, not a manual. Goal: **run the `pi` coding agent at the full
+`CTX_SIZE=262144` with reasoning ON, at the highest tok/s achievable**, measured
+by `examples/pi-sdk/bench_pi.ts`. The full window is the point — capping the
+context to buy speed is not a win here, it is a different product. Reasoning-off
+results are controls, never headlines.
 
-## Current best configuration
+## Current best configuration (and what it actually achieves)
 
-`scripts/run_llamacpp.sh` (HEAD `fbb6410`; fork build `b10685` / `7dffb158d`)
-ships `CTX_SIZE=65536`, `KV_TYPE=auto` (f16 at 64K), `-fa on -ngl 99 -np 1
---jinja --spec-type ngram-simple`, `THINKING=on`, `PI_THINKING=medium` →
-**41.4 tok/s** decode at 32.5K ctx (`bench/RESULTS.md:21`, commit `6a7786e`).
+`scripts/run_llamacpp.sh` (fork build `b10685` / `7dffb158d`) ships
+`CTX_SIZE=262144`, `KV_TYPE=auto`, `-fa on -ngl 99 -np 1 --jinja
+--spec-type ngram-simple`, `THINKING=on`, `PI_THINKING=medium`.
 
-The other two headlines are controls, not this config: 147 vs 49 tok/s on a
-copy-heavy edit with ngram (`bench/RESULTS.md:39`, `e7393f0`) and 44.1 tok/s
-empty-context (`bench/RESULTS.md:19`) were both measured **thinking off**.
-`run_llamacpp.sh:56` still ships `CTX_SIZE=262144` (which forces KV `q4_0`,
-25.1 tok/s) while production intent is 65536. That contradiction is live.
+At 262144 the `auto` rule resolves to **q4_0 KV** — it is the only type that
+fits: f16 KV is 64 KiB/token = 16 GiB and q8_0 is 8 GiB, and both were measured
+to fail allocation at this context. So the 262K configuration is also the
+q4_0 one, and that matters because **q4_0 is the slowest KV type measured**:
+at 32,534 tokens it is 25.1 tok/s against f16's 41.4
+(`bench/RESULTS.md`, ledger `kv-cache-type-f16-fastest`). The type that fits is
+the one that costs ~39% of decode.
+
+**Decode at the full 262,144 window has not been measured.** The best available
+proxy is 25.1 tok/s at 32,534 tokens with this KV type, and prefill/attention
+costs grow with depth, so the real figure is lower. Measuring it is the single
+most useful open task — it needs ~13 minutes of prefill, which is why it has
+been deferred, not skipped.
+
+Two headline numbers in `bench/RESULTS.md` are controls, not this config: 147 vs
+49 tok/s on a copy-heavy edit with ngram (`e7393f0`) and 44.1 tok/s
+empty-context were both measured **thinking off**, and ngram speculation was
+measured neutral (~49.4 vs 49.4) with reasoning on.
 
 ## Do not re-try these
 

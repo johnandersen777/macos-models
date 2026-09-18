@@ -31,7 +31,11 @@ NOMINAL_GBS="${NOMINAL_GBS:-640}"      # RX 9070 XT peak
 READ_GBS="${READ_GBS:-590}"            # measured coalesced read, docs/kernels.md:410
 TARGET_PCT="${TARGET_PCT:-90}"         # the plan's target fraction is still open
 SHIPPED_CTX="${SHIPPED_CTX:-262144}"   # run_llamacpp.sh:56
-INTENT_CTX="${INTENT_CTX:-65536}"      # production intent
+# The goal is pi at the FULL window, so shipped and intent are the same number.
+# They were briefly different -- an earlier plan draft assumed the target was a
+# 64K edit turn, and this line reported the shipped default as a contradiction.
+# It was the assumption that was wrong, not the default.
+INTENT_CTX="${INTENT_CTX:-262144}"     # production intent: the full window
 
 usage() {
     cat >&2 <<'EOF'
@@ -77,7 +81,8 @@ gbs = gb * rate
 n, r, t = float(nominal), float(read), float(target) / 100.0
 
 print(f"roofline   model    {model}  {gb:.3f} GB")
-print(f"           decode   {rate:g} tok/s   (reasoning OFF -- provisional for the shipped config)")
+print(f"           decode   {rate:g} tok/s empty-context, weights only"
+      f"   (the ceiling this floor describes)")
 print(f"           floor    {gb:.3f} GB x {rate:g} tok/s = {gbs:.0f} GB/s")
 print(f"           ratio    {gbs / n * 100:.1f}% of {n:.0f} GB/s nominal"
       f"  ({gbs / r * 100:.1f}% of the {r:.0f} GB/s measured read ceiling)")
@@ -85,8 +90,12 @@ need = n * t
 print(f"           target   {target}% = {need:.0f} GB/s = {need / gb:.1f} tok/s"
       f"  gap {need - gbs:+.0f} GB/s ({(need - gbs) / gb:+.1f} tok/s)")
 print(f"           shipped  CTX_SIZE={shipped_ctx} (run_llamacpp.sh:56) -> KV {shipped_kv}")
-print(f"           intent   CTX_SIZE={intent_ctx} -> KV {intent_kv}"
-      f"   (contradiction is live, not settled)")
+if shipped_ctx == intent_ctx:
+    print(f"           intent   CTX_SIZE={intent_ctx} -> KV {intent_kv}"
+          f"   (shipped matches the goal: pi at the full window)")
+else:
+    print(f"           intent   CTX_SIZE={intent_ctx} -> KV {intent_kv}"
+          f"   (MISMATCH: shipped and intent disagree)")
 PY
 }
 
