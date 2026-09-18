@@ -31,11 +31,24 @@ build, check which binary produced it before doubting the number.
 
 At 262144 the `auto` rule resolves to **q4_0 KV** — it is the only type that
 fits: f16 KV is 64 KiB/token = 16 GiB and q8_0 is 8 GiB, and both were measured
-to fail allocation at this context. So the 262K configuration is also the
-q4_0 one, and that matters because **q4_0 is the slowest KV type measured**:
-at 32,534 tokens it is 25.1 tok/s against f16's 41.4
-(`bench/RESULTS.md`, ledger `kv-cache-type-f16-fastest`). The type that fits is
-the one that costs ~39% of decode.
+to fail allocation at this context.
+
+The old reading here was "the type that fits is the one that costs ~39% of
+decode" (25.1 tok/s against f16's 41.4 at 32,534). **That penalty is gone.** It
+was a kernel-selection artifact, not a property of the cache format: q4_0 K/V
+was routed to the VEC flash-attention kernel, which has no GQA grouping, and
+TILE routing removed it. Measured in one run at depth 8192, reps 3:
+
+| KV type | TG | vs f16 |
+|---|---:|---:|
+| f16 | 47.01 | — |
+| q4_0 | 45.17 | −3.9% |
+| q8_0 | 44.67 | −5.0% |
+
+So the ranking is now flat to within 5% and **non-monotonic in bytes** — f16 is
+fastest while carrying 3.5x q4_0's traffic, consistent with all three being
+L2-resident at that depth. Do not reuse the old 25.1/34.4/41.4 table to reason
+about KV cost; `kv-cache-type-f16-fastest` is superseded on its mechanism.
 
 **Measured at last (ledger `decode-at-full-262k-window`):**
 

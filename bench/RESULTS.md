@@ -90,7 +90,7 @@ screen run on unrealistic input.
 PrismML's published `PQ2_0` figures on an RTX 5060 Ti 16 GB (CUDA) are TG 44.4
 / PP 1029. This card matches it on short-context decode and beats it on prefill.
 
-## The KV cache type is the biggest engine lever
+## The KV cache type was the biggest engine lever — and it was a kernel artifact
 
 Measured at a fixed 32,534-token context, same server and prompt:
 
@@ -100,10 +100,29 @@ Measured at a fixed 32,534-token context, same server and prompt:
 | `q8_0` | 34.4 | 9416 MB |
 | `q4_0` | 25.1 | 8977 MB |
 
-**The smaller cache is the slower one** — a 65% decode difference between f16
-and q4_0, in the opposite direction to the byte counts. The quantised attention
-path costs more per byte than the bytes it saves, so the win is not in moving
-less data but in avoiding the q4_0 dequantise path.
+That table read as "the smaller cache is the slower one", a 65% decode
+difference in the opposite direction to the byte counts, with the conclusion
+that the quantised attention path costs more per byte than the bytes it saves.
+
+**The conclusion was wrong, and the mechanism was kernel selection.** q4_0 K/V
+was routed to the VEC flash-attention kernel, which hardcodes `ncols2 = 1` and
+so has no GQA grouping; f16 fell through to TILE, which groups query heads.
+Routing quantised K/V to TILE too (ledger `quant-kv-tile-routing-wins`) removed
+the difference. Re-measured in one run at depth 8192, reps 3:
+
+| KV type | TG tok/s | vs f16 |
+|---|---:|---:|
+| `f16` | **47.0** | — |
+| `q4_0` | 45.2 | −3.9% |
+| `q8_0` | 44.7 | −5.0% |
+
+Flat to within 5%, and **non-monotonic in bytes** — f16 leads while carrying
+3.5x q4_0's traffic, which is what L2 residency at that depth predicts and what
+a per-byte dequantise cost does not. The byte counts were never the lever; the
+kernel was. Depth differs between the two tables (32,534 vs 8,192), so this is
+not a strict like-for-like restatement — but the *mechanism* the old table
+claimed is refuted, and the practical consequence is large: at 262K only q4_0
+fits, and it no longer costs 39% to use it.
 
 This also refutes the obvious explanation for the context slope. If decode were
 limited by KV *traffic*, f16 — which moves ~3.5x the bytes of q4_0 — would be

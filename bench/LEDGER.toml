@@ -35,18 +35,18 @@ schema_version = 1
 
 [[finding]]
 id = "kv-cache-type-f16-fastest"
-status = "settled"
-verdict = "adopted"
+status = "superseded"
+verdict = "superseded"
 claim_kind = "effect"
-observation = "at a 32,534-token prompt, ctx 32768: f16 41.41 / q8_0 34.38 / q4_0 25.13 tok/s — f16 is +64.8% over q4_0 while moving ~3.5x the KV bytes"
-mechanism = "batch-1 decode with quantised K/V selects flash_attn_ext_vec (fattn.cu:527-531), whose q4_0 path costs more per byte than the bytes it saves: ggml_cuda_memcpy_1<sizeof(int), 2> (fattn-common.cuh:166) compiles to two 16-bit loads instead of one 32-bit load, plus a separate scalar half load for K_q4_0[ib].d (fattn-common.cuh:173), and dequantize_V_q4_0 (fattn-common.cuh:409-418) does two 16-bit loads per four values. f16 takes wide half2 loads instead (vec_dot_fattn_vec_KQ_f16). The limiter is per-byte cost in the quantised path, not bytes of traffic."
+observation = "SUPERSEDED -- do not use this table to reason about KV cost. At a 32,534-token prompt, ctx 32768: f16 41.41 / q8_0 34.38 / q4_0 25.13 tok/s, i.e. f16 +64.8% over q4_0 while moving ~3.5x the KV bytes. True as measured; the interpretation was not. Post-TILE at depth 8192 the same three types are 47.01 / 44.67 / 45.17, flat to within 5%"
+mechanism = "SUPERSEDED BY quant-kv-tile-routing-wins. The mechanism recorded here was kernel SELECTION, and it was misattributed to per-byte dequantise cost: q4_0 K/V went to VEC (no GQA grouping) while f16 fell through to TILE (grouped), so the two arms differed in kernel, not only in cache format. Routing quantised K/V to TILE collapsed the gap from -39% to -3.9% (see kv-type-ranking-post-tile). The original mechanism text is kept below because the wrong reasoning is the useful part. --- batch-1 decode with quantised K/V selects flash_attn_ext_vec (fattn.cu:527-531), whose q4_0 path costs more per byte than the bytes it saves: ggml_cuda_memcpy_1<sizeof(int), 2> (fattn-common.cuh:166) compiles to two 16-bit loads instead of one 32-bit load, plus a separate scalar half load for K_q4_0[ib].d (fattn-common.cuh:173), and dequantize_V_q4_0 (fattn-common.cuh:409-418) does two 16-bit loads per four values. f16 takes wide half2 loads instead (vec_dot_fattn_vec_KQ_f16). The limiter is per-byte cost in the quantised path, not bytes of traffic."
 workload_class = "engine-decode"
 n_per_arm = 1
 effect_pct = 64.8
 ci95 = [61.2, 68.4]
 interval_basis = "point effect widened by the harness minimum detectable effect at reps=1 (3.6%, plan defect 3: within-arm CV ~0.9%). These runs persisted only the median (bench.py:191-193 at the time), so no per-rep spread exists to build a real CI from. The q4_0 arm was measured twice independently and agreed to 0.08% (25.11 in run-20260918-125026 vs 25.13 in run-20260918-132955), which is why the effect is trusted despite n=1."
 mde_pct = 3.6
-why_tempting = "Smaller cache = fewer bytes = faster. The byte counts say q4_0 must win: f16 KV is 64 KiB/token against q4_0's ~4.5 KiB/token, and at 32K that is 2.0 GB vs 0.15 GB of KV to stream per step. Every generic 'KV quantisation' writeup says the same thing, and the VRAM column in RESULTS.md (10291 vs 8977 MB) makes the trade look like a pure cost. The direction is the opposite of the byte arithmetic."
+why_tempting = "Superseded, and this field is now the most useful part of the record. Smaller cache = fewer bytes = faster. The byte counts say q4_0 must win: f16 KV is 64 KiB/token against q4_0's ~4.5 KiB/token, and at 32K that is 2.0 GB vs 0.15 GB of KV to stream per step. Every generic 'KV quantisation' writeup says the same thing, and the VRAM column in RESULTS.md (10291 vs 8977 MB) makes the trade look like a pure cost. The direction is the opposite of the byte arithmetic."
 falsifier = """rocprofv3 --kernel-trace --output-format csv -d /tmp/kv-f16 -- <llama-bench> -m models/Ternary-Bonsai-2-27B-PQ2_0.gguf -ngl 99 -fa on -ctk f16 -ctv f16 -p 0 -n 128 -d 32768 ; then the same with -ctk q4_0 -ctv q4_0 and compare which FA kernel appears"""
 falsifier_rationale = "Mechanism check, not a re-run: if the two arms select DIFFERENT flash-attention kernels (f16 falling through to flash_attn_tile via fattn.cu:519-533, :376-389, q4_0 staying on VEC), the 65% is kernel selection and this record's mechanism is wrong. Tracked as its own open record: which-fa-kernel-each-kv-type-runs."
 falsifier_parser = "shell"
@@ -667,4 +667,28 @@ replication_parser = "bench.py"
 raw_run_ids = ["run-20260918-154356", "run-20260918-154420", "profile-20260918-154604", "profile-20260918-154647"]
 doc_evidence = "docs/decode-budget.md:45 (the experiment this opens), docs/kernels.md:521 (roadmap item 3, second route), bench/profile_kernels.sh:50"
 build = "local gfx1201-only ninja+ccache build of the fork (HEAD 928b1ab + the TILE routing patch), NOT the PrismML release binary -- the release has no patch, so it cannot reproduce this. resolve_llamacpp_bin now prefers a local build automatically, and bench/configs.py resolves through it, so neither the launcher nor the harness needs LLAMACPP_BIN hand-wired any more; both used to point at the release, which is why this win had no effect on anything for a while. Patch: ggml/src/ggml-cuda/fattn.cu, quantised-KV branch of ggml_cuda_get_best_fattn_kernel, TILE by default with GGML_CUDA_FATTN_QUANT_TILE=0 as the escape hatch. Single binary for both arms, so build configuration is not a confound."
+date = "2026-09-18"
+
+[[finding]]
+id = "kv-type-ranking-post-tile"
+status = "settled"
+verdict = "adopted"
+claim_kind = "effect"
+observation = "with TILE routing in place, the three KV types are flat to within 5% at depth 8192 in a single run, reps 3: f16 47.01 / q4_0 45.17 / q8_0 44.67 tok/s. q4_0 is -3.9% against f16 and q8_0 -5.0%, both far outside their own MDE (0.56% and 0.57%), so the ordering is real -- but it is NON-MONOTONIC in bytes, with f16 leading while carrying ~3.5x q4_0's KV traffic."
+mechanism = "at depth 8192 the per-layer KV working set is 33.5 MiB for f16 (134 MiB / 16 full-attention layers) against a 64 MB L2, so all three types are L2-resident and DRAM traffic stops being the limiting term. TILE is therefore not paying for the bytes, which is why the byte ordering does not predict the throughput ordering. What remains is per-type decode overhead at the margin. This also bounds the earlier record: the -39% q4_0 penalty was kernel selection (VEC vs TILE), not the cache format, and with the kernel held constant the format costs ~4%."
+workload_class = "engine-decode"
+n_per_arm = 3
+effect_pct = -3.9
+ci95 = [-4.9, -2.9]
+interval_basis = "same-run comparison, reps 3, using the harness's per-config MDE: 0.89% (f16), 0.56% (q4_0), 0.57% (q8_0), all CVs under 0.4%. The interval spans the q8_0-vs-q4_0 difference as well as the measurement error, since the two quantised types are not separable from each other here (44.67 vs 45.17, MDE ~0.6% each) -- only the f16 gap is. ONE DEPTH ONLY: this says nothing about 32K or 262K, where f16's working set leaves L2 (134 MiB at 32K) and the byte ordering may reassert itself. Do not extrapolate this flatness to full context."
+mde_pct = 0.56
+why_tempting = "The pre-TILE table (f16 41.4 / q8_0 34.4 / q4_0 25.1) is a clean, monotonic-in-quantisation-bits story that fits every intuition about cache quantisation being a quality/size tradeoff, and it survived several rounds of reuse because nothing in it was wrong as a measurement. The trap is that all three arms were never shown to run the same kernel, so a comparison advertised as being over cache format was silently also a comparison over attention kernel -- and the kernel term dominated by 10x. Anyone reusing the table to decide a KV type would have paid for a 39% penalty that no longer exists."
+falsifier = "python3 bench/bench.py --configs kv16,kv8,kv4 --ctx 32768 --prompts 262144 --reps 1 --allow-slow"
+falsifier_rationale = "The claim being tested is that the flatness is L2 residency and not a property of the cache formats. Measuring the same three configs at a depth where f16's per-layer working set is far outside L2 tests the mechanism directly: if the byte ordering reasserts itself at depth -- q4_0 pulling ahead of f16, against the 8192 result -- the L2 explanation is right and this record is depth-bounded exactly as its interval says. If the three stay flat to 262K, then KV format genuinely does not matter on this card post-TILE and the whole KV-type axis can be dropped from future reasoning. Note this command cannot be run as written for f16 at 262144: f16 KV does not fit at that context, which is the constraint that forces q4_0 in production; use ctx 131072 or accept a reduced depth."
+falsifier_parser = "bench.py"
+replication_cmd = "python3 bench/bench.py --configs kv16,kv8,kv4 --ctx 32768 --prompts 8192 --reps 3"
+replication_parser = "bench.py"
+raw_run_ids = ["run-20260918-155920"]
+doc_evidence = "bench/RESULTS.md:93 (the re-measured table), AGENTS.md (current best configuration, the KV table), docs/decode-budget.md:8"
+build = "local gfx1201-only ninja+ccache build of the fork, HEAD 928b1ab + the TILE routing patch (default). The PrismML release cannot reproduce this: it has no patch, and on it q4_0 runs VEC."
 date = "2026-09-18"
