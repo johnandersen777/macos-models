@@ -16,10 +16,12 @@
 #   CTX_SIZE          context window in tokens (default: 262144). The model
 #                     supports the full 262K; KV_TYPE is what decides whether
 #                     that actually fits in VRAM.
-#   KV_TYPE           KV cache quantisation (default: q4_0). This is the single
-#                     biggest lever on both VRAM and context length: f16 costs
-#                     64 KiB/token (16 GiB at 262K), q4_0 costs ~16 KiB/token
-#                     (~4 GiB). Requires -fa.
+#   KV_TYPE           KV cache quantisation (default: auto -> the widest type
+#                     the context can afford, see resolve_kv_type). This is the
+#                     biggest engine lever on decode and it runs opposite to the
+#                     byte counts: f16 is 65% FASTER than q4_0 at the same
+#                     context, because the quantised attention path costs more
+#                     per byte than the bytes it saves. Requires -fa.
 #   GPU_OFFLOAD        layers to offload (default: 999 = all)
 #   THINKING          "on" keeps the model's reasoning mode (default: on).
 #                     Bonsai is a reasoning model and thinks by default.
@@ -30,6 +32,9 @@
 #   REASONING_EFFORT  reasoning effort level handed to the chat template,
 #                     e.g. medium. The model card notes `low` is not really
 #                     supported and behaves like `xhigh`.
+#   SPEC_TYPE         speculative decoding type (default: ngram-simple; "none"
+#                     disables). See the note below on why ngram and not a
+#                     draft model.
 #   THREADS           CPU threads (default: unset = llama.cpp picks)
 #   LLAMACPP_EXTRA    extra llama-server flags (e.g. "--no-warmup")
 set -euo pipefail
@@ -130,6 +135,34 @@ fi
 
 if [ -n "$THREADS" ]; then
     ARGS+=(-t "$THREADS")
+fi
+
+# ngram speculative decoding, on by default.
+#
+# Bonsai 2 ships no draft model (no MTP/DFlash/dspark pack), so the
+# model-draft speculative paths have nothing to point at. The ngram family
+# needs none: it drafts by matching a repeated n-gram against the context.
+#
+# This is worth a default because it is free where it does not help and large
+# where it does. Measured with bench/spec_bench.py on a copy-heavy code edit
+# (rename a class through a module and return the file), same server, thinking
+# off:
+#
+#     no speculation    49.4 tok/s
+#     ngram-mod        102.4 tok/s   (+107%)
+#     ngram-simple     147.0 tok/s   (+197%)
+#
+# and on prose the same flags measured 37.8 vs 38.0 -- i.e. nothing. A coding
+# agent spends most of its turns rewriting files it already has in context,
+# which is the favourable case.
+#
+# Two caveats. ngram-cache is NOT a safe default: it measured -11.7% on the
+# same workload. And drafting only pays when the output repeats the context --
+# with thinking on, a model emits prose and the gain disappears entirely, which
+# is why it composes with the reasoning setting rather than replacing it.
+SPEC_TYPE="${SPEC_TYPE:-ngram-simple}"
+if [ -n "$SPEC_TYPE" ] && [ "$SPEC_TYPE" != "none" ]; then
+    ARGS+=(--spec-type "$SPEC_TYPE")
 fi
 
 # shellcheck disable=SC2206

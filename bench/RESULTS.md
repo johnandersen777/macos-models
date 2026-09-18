@@ -18,7 +18,45 @@ shown in `bench/README.md`.
 | Model load | ~2 s (warm page cache) |
 | Decode, empty context | 44.1 tok/s |
 | Decode, 8K context | 38.0 tok/s |
-| Decode, 32K context | 25.1 tok/s |
+| Decode, 32K context | 25.1 tok/s (q4_0 KV) / **41.4** (f16 KV, <=64K) |
+| Decode, copy-heavy code edit | **147 tok/s** with ngram speculation |
+
+## ngram speculative decoding is the biggest lever, and it is free
+
+Bonsai 2 ships no draft model, so the model-draft speculative paths have
+nothing to point at — but the `ngram-*` family needs none: it drafts by
+matching a repeated n-gram against the context. That is exactly the shape of a
+coding agent's work, which spends most of its turns rewriting files it already
+has in context.
+
+Measured with `bench/spec_bench.py` (rename a class through a module and return
+the file), same server, thinking off:
+
+| `--spec-type` | TG tok/s | vs none |
+|---|---:|---:|
+| none | 49.4 | — |
+| `ngram-mod` | 102.4 | **+107%** |
+| `ngram-simple` | **147.0** | **+197%** |
+| `ngram-cache` | 43.6 | -11.7% |
+
+`ngram-simple` is now the server default (`SPEC_TYPE`). It is safe to default
+because it costs nothing where it does not apply: the same flags on prose
+measured 37.8 vs 38.0 tok/s, i.e. nothing. `ngram-cache` is *not* safe and is
+excluded.
+
+**Two traps in measuring this.**
+
+First, the effect is invisible unless thinking is off. The initial run returned
+`content: ''` for every variant — a reasoning model with default effort spent
+all 400 tokens thinking, so the copy-heavy output being measured never
+happened and speculation correctly did nothing. Drafting only pays when the
+output repeats the context, and reasoning prose is the case where it cannot.
+This composes with the effort setting rather than replacing it.
+
+Second, an earlier screen of these same flags against prose filler found them
+neutral and drew the conclusion that ngram was not worth using. That was the
+wrong workload, not a negative result — worth remembering before trusting a
+screen run on unrealistic input.
 
 PrismML's published `PQ2_0` figures on an RTX 5060 Ti 16 GB (CUDA) are TG 44.4
 / PP 1029. This card matches it on short-context decode and beats it on prefill.
