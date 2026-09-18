@@ -87,6 +87,26 @@ CUDA assets — no Linux ROCm build.
 
 `scripts/lib/backend.sh` finds this automatically, or set `LLAMACPP_BIN`.
 
+**But if you have built the fork locally, that build is used instead**, because
+a release archive cannot carry a local patch. The precedence is
+`LLAMACPP_BIN` > `PRISM_LLAMACPP_DIR` > a local build at
+`$PRISM_SRC/build-ninja` > this release > `PATH`. The local build is only
+accepted when its `CMakeCache.txt` says it was configured for the requested
+backend, so a stray Vulkan build cannot be picked up on a ROCm box. Which
+binary is in play matters: the +17.99% TILE flash-attention routing win exists
+only in a local build, and while the launcher pointed at the release it had no
+effect on anything.
+
+```bash
+./scripts/build_prism.sh          # build the fork locally (ccache + ninja)
+```
+
+To check which binary the launcher and the benchmark harness will use:
+
+```bash
+bash -c '. scripts/lib/backend.sh && resolve_llamacpp_bin'
+```
+
 ### 2. Download the model
 
 ```bash

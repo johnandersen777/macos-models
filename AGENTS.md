@@ -6,6 +6,23 @@ by `examples/pi-sdk/bench_pi.ts`. The full window is the point — capping the
 context to buy speed is not a win here, it is a different product. Reasoning-off
 results are controls, never headlines.
 
+## Where the binary comes from (read this before believing any number)
+
+`resolve_llamacpp_bin` now prefers **a locally-built fork** over the PrismML
+release, and only when the build directory's `CMakeCache.txt` says it was
+configured for the requested backend. It does not outrank `LLAMACPP_BIN` or
+`PRISM_LLAMACPP_DIR` — explicit beats implicit at every level, because an
+implicit preference that silently overrides an explicit one is how the Vulkan
+binary got selected on a ROCm box.
+
+This matters because **a release archive cannot carry a local patch**, and
+`resolve_llamacpp_bin` used to point the launcher at the release. The +17.99%
+TILE routing win (`quant-kv-tile-routing-wins`) therefore sat in a build
+nothing ran until this was fixed. If a number here disagrees with a release
+build, check which binary produced it before doubting the number.
+
+    ls -l "$(resolve_llamacpp_bin)"        # which one, right now
+
 ## Current best configuration (and what it actually achieves)
 
 `scripts/run_llamacpp.sh` (fork build `b10685` / `7dffb158d`) ships
@@ -51,6 +68,16 @@ measured neutral (~49.4 vs 49.4) with reasoning on.
 
 Plausible, tried or seriously analysed this session, and lost. Re-deriving them
 is the likeliest way to burn a day:
+
+- **"Do not force `BEST_FATTN_KERNEL_TILE`" was wrong, and it cost real time.**
+  The instruction was in the roadmap for good reasons — TILE stages an f16 copy
+  of K/V (~4.9 GB/step at 32K) — but it was a cost argument **in bytes**, made
+  before either kernel had a measured **time**. Measured, TILE is 6.2x faster on
+  attention and worth **+17.99%** TG, with prefill unchanged. The lesson
+  generalises past this kernel: a cost argument in the wrong unit is not a weak
+  argument, it is an uncheckable one, and it sat in the roadmap as a "do not".
+  Corollary: **GQA-grouping the vec kernel is dead** — TILE already has the
+  grouping, and a grouped VEC needs 768 registers against a 256 cap.
 
 - **`nwarps=8` for the Prism quant types** — built, **8.6% slower**, reverted
   (`d8afe65`, `docs/kernels.md:128`). Its A/B also compared a fat multi-arch

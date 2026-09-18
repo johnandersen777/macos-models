@@ -11,6 +11,7 @@ Context length (`-c`) is NOT part of a config: bench.py launches one server per
 from __future__ import annotations
 
 import os
+import subprocess
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -22,11 +23,41 @@ MODEL = os.environ.get(
 )
 
 # The fork binary. Overridable so we can sweep builds (HIP vs CPU fallback).
-# Default is the extracted PrismML ROCm release archive.
-BINARY = os.environ.get(
-    "BENCH_BIN",
-    "/home/johnandersen777/prism-llama.cpp/rocm/llama-prism-b10685-7dffb15/llama-server",
+#
+# The default resolves through scripts/lib/backend.sh rather than naming the
+# release archive, because the harness MUST measure the same binary the launcher
+# runs. It did not, and the cost was concrete: the +17.99% TILE routing win
+# lives only in a locally-built fork, and an A/B "verifying" it silently ran the
+# unpatched release in BOTH arms -- producing two perfectly consistent numbers
+# about a binary that had neither arm's change in it. Every measurement taken
+# while a local patch exists is meaningless otherwise.
+RELEASE_FALLBACK = (
+    "/home/johnandersen777/prism-llama.cpp/rocm/llama-prism-b10685-7dffb15/llama-server"
 )
+
+
+def _resolve_binary() -> str:
+    override = os.environ.get("BENCH_BIN")
+    if override:
+        return override
+    # Shell out so there is one implementation of the precedence rules
+    # (LLAMACPP_BIN > PRISM_LLAMACPP_DIR > local build > release) rather than a
+    # Python copy that can drift from the shell one.
+    try:
+        result = subprocess.run(
+            ["bash", "-c", '. "$1/scripts/lib/backend.sh" && resolve_llamacpp_bin',
+             "bash", str(REPO)],
+            capture_output=True, text=True, timeout=30,
+        )
+        resolved = result.stdout.strip().splitlines()[-1] if result.stdout.strip() else ""
+        if result.returncode == 0 and resolved:
+            return resolved
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return RELEASE_FALLBACK
+
+
+BINARY = _resolve_binary()
 
 # Flash attention is mandatory for this model. -np 1 matters: -c is the *total*
 # context in this build, so extra slots would split the window instead of

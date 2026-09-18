@@ -59,6 +59,23 @@ detect_backend() {
 # version-suffixed directory, so glob it), then a source build. Anything on
 # PATH is a last resort and gets a loud warning, because a stock binary is
 # exactly the failure mode this repo exists to avoid.
+# True when a cmake build directory was configured for the named backend.
+#
+# Needed because a build directory's name says nothing about what it holds:
+# "build-ninja" is a generator, not a backend, and the bug this file already
+# documents -- a Vulkan binary selected on a ROCm box -- is exactly this shape.
+build_is_backend() {
+    local dir="$1" want="$2" cache="$1/CMakeCache.txt"
+    [ -f "$cache" ] || return 1
+    case "$want" in
+        rocm)   grep -qE '^GGML_HIP:BOOL=ON'    "$cache" ;;
+        vulkan) grep -qE '^GGML_VULKAN:BOOL=ON' "$cache" ;;
+        metal)  grep -qE '^GGML_METAL:BOOL=ON'  "$cache" ;;
+        cpu)    grep -qE '^GGML_HIP:BOOL=OFF'   "$cache" ;;
+        *)      return 0 ;;
+    esac
+}
+
 resolve_llamacpp_bin() {
     if [ -n "${LLAMACPP_BIN:-}" ]; then
         if [ -x "$LLAMACPP_BIN" ]; then
@@ -67,6 +84,32 @@ resolve_llamacpp_bin() {
         fi
         echo "LLAMACPP_BIN=$LLAMACPP_BIN is not executable" >&2
         exit 1
+    fi
+
+    # A locally-built fork outranks the *default* release roots, because the
+    # only reason to build the fork locally is to have changed it, and a release
+    # archive cannot carry a local patch -- so preferring the release silently
+    # discards the change. That is not hypothetical: the +17.99% TILE routing win
+    # (bench/LEDGER.toml:quant-kv-tile-routing-wins) exists only in a local
+    # build, and this function pointed the launcher at the unpatched release
+    # until it was fixed.
+    #
+    # It does NOT outrank PRISM_LLAMACPP_DIR: naming a directory is an explicit
+    # instruction, exactly like LLAMACPP_BIN above, and the precedence is
+    # explicit-beats-implicit at every level. (tests/test_scripts.sh asserts
+    # this -- an earlier version of this change outranked it and broke the
+    # "finds a binary two levels deep" case.)
+    if [ -z "${PRISM_LLAMACPP_DIR:-}" ]; then
+        local prism_src="${PRISM_SRC:-$HOME/src/prism-llama-src}"
+        local build
+        for build in "$prism_src/build-ninja" "$prism_src/build"; do
+            [ -x "$build/bin/llama-server" ] || continue
+            if build_is_backend "$build" "$BACKEND"; then
+                echo "$build/bin/llama-server"
+                return
+            fi
+            echo "warning: skipping $build/bin/llama-server -- not a $BACKEND build." >&2
+        done
     fi
 
     # Archives unpack to a per-backend directory, and whether the binary sits

@@ -182,6 +182,47 @@ check "profile_kernels.sh does not assign its KV type from the exported KV_TYPE"
     "0" "$(grep -c '^KV_TYPE=' "$REPO_DIR/bench/profile_kernels.sh")"
 check "profile_kernels.sh defines its own PROFILE_KV_TYPE default" \
     "1" "$(grep -c 'PROFILE_KV_TYPE="${PROFILE_KV_TYPE:-' "$REPO_DIR/bench/profile_kernels.sh")"
+
+# A locally-built fork must win over a downloaded release: the only reason to
+# build the fork locally is to have changed it, and a release archive cannot
+# carry a local patch. Getting this wrong is silent -- the launcher runs, the
+# model answers, and the patch is simply absent -- which is how the +17.99%
+# TILE routing win sat unused while the launcher pointed at the release.
+LOCAL_BUILD="${PRISM_SRC:-$HOME/src/prism-llama-src}/build-ninja/bin/llama-server"
+if [ -x "$LOCAL_BUILD" ]; then
+    check "a local HIP build outranks the released archive" \
+        "$LOCAL_BUILD" "$(REPO_DIR="$REPO_DIR" BACKEND=rocm bash -c \
+            '. "$REPO_DIR/scripts/lib/backend.sh" && resolve_llamacpp_bin')"
+    check "the local build is skipped when the backend does not match" \
+        "no" "$(REPO_DIR="$REPO_DIR" BACKEND=cpu bash -c \
+            '. "$REPO_DIR/scripts/lib/backend.sh" && resolve_llamacpp_bin' 2>/dev/null \
+            | grep -qx "$LOCAL_BUILD" && echo yes || echo no)"
+    # The backend check has to read the cache, not the directory name: every
+    # cmake dir on this box is called build-ninja or build regardless of what
+    # it was configured for.
+    check "build_is_backend reads the cmake cache" \
+        "1" "$(grep -c 'CMakeCache.txt' "$REPO_DIR/scripts/lib/backend.sh")"
+else
+    printf '  skip no local fork build at %s\n' "$LOCAL_BUILD"
+fi
+
+
+# The harness must benchmark the binary the launcher runs. bench/configs.py
+# used to hard-code the release archive, so an A/B that "verified" the TILE
+# routing win ran the UNPATCHED release in both arms and produced two
+# consistent, meaningless numbers. Shelling out to backend.sh keeps one
+# implementation of the precedence rules instead of a Python copy that drifts.
+CONFIGS_BIN="$(python3 -c 'import sys; sys.path.insert(0, "bench"); import configs; print(configs.BINARY)')"
+RESOLVED_BIN="$(REPO_DIR="$REPO_DIR" bash -c '. "$REPO_DIR/scripts/lib/backend.sh" && resolve_llamacpp_bin')"
+
+check "bench/configs.py benchmarks the same binary the launcher runs" \
+    "$RESOLVED_BIN" "$CONFIGS_BIN"
+
+check "BENCH_BIN still overrides the resolved default" \
+    "/tmp/definitely-not-a-real-binary" \
+    "$(BENCH_BIN=/tmp/definitely-not-a-real-binary python3 -c '
+import sys; sys.path.insert(0, "bench"); import configs; print(configs.BINARY)')"
+
 echo
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
