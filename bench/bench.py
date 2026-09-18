@@ -34,6 +34,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import configs as cfg  # noqa: E402
+import env_record  # noqa: E402
 from llamacpp import (  # noqa: E402
     BenchError,
     Client,
@@ -327,24 +328,28 @@ def run_config(
     return result
 
 
-def write_outputs(results: list[RunResult], stamp: str) -> Path:
-    """Persist raw JSON, a flat CSV, and a markdown summary."""
+def write_outputs(
+    results: list[RunResult], stamp: str, environment: dict[str, Any] | None = None
+) -> Path:
+    """Persist raw JSON, a flat CSV, and a markdown summary.
+
+    `environment` is the record from env_record.collect(): the binary and
+    shared-object hashes, the cmake recipe hash, the model hash, the ROCm and
+    driver versions, and the GPU state before and after. It is what makes two
+    runs distinguishable from their JSON alone -- a path and a model filename
+    were not, and an A/B that compared a fat multi-arch release against a local
+    gfx1201-only build attributed the ISA-target confound to a patch.
+    """
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
+    payload: dict[str, Any] = {"generated": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+    if environment is not None:
+        payload["host"] = env_record.host_block(environment)
+        payload["environment"] = environment
+    payload["runs"] = [r.as_dict() for r in results]
+
     json_path = RESULTS_DIR / f"run-{stamp}.json"
-    json_path.write_text(
-        json.dumps(
-            {
-                "generated": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                "host": {
-                    "cpu": "AMD Ryzen 7 7700X",
-                    "gpu": "AMD Radeon RX 9070 XT (gfx1201)",
-                },
-                "runs": [r.as_dict() for r in results],
-            },
-            indent=2,
-        )
-    )
+    json_path.write_text(json.dumps(payload, indent=2))
 
     rows: list[dict[str, Any]] = []
     for run in results:
@@ -476,7 +481,21 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="only check that the server starts at this ctx; skip throughput",
     )
+    parser.add_argument(
+        "--env-only",
+        action="store_true",
+        help=(
+            "print the runtime-environment record (binary and .so hashes, cmake "
+            "recipe hash, model hash and GGUF header, ROCm/driver/kernel, GPU "
+            "state) and exit. Starts no server and allocates no VRAM, so it is "
+            "safe to run while another measurement owns the GPU."
+        ),
+    )
     args = parser.parse_args(argv)
+
+    if args.env_only:
+        print(json.dumps(env_record.collect(args.binary, args.model), indent=2))
+        return 0
 
     for path, label in ((args.binary, "binary"), (args.model, "model")):
         if not Path(path).exists():
@@ -499,6 +518,12 @@ def main(argv: list[str] | None = None) -> int:
     if not args.fit_only:
         # Never ask for a prompt larger than the window, and drop doubles.
         prompt_sizes = sorted({min(p, args.ctx) for p in args.prompts})
+
+    # What this sweep was measured on, probed rather than asserted. Captured
+    # around the sweep on purpose: a card that was idle at the start and hot at
+    # the end is a different measurement from one that was hot throughout. Not
+    # collected for --fit-only, which writes nothing and should stay quick.
+    environment = None if args.fit_only else env_record.collect(args.binary, args.model)
 
     results: list[RunResult] = []
     for name in args.configs:
@@ -533,7 +558,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    write_outputs(results, stamp)
+    env_record.close_machine_state(environment)
+    write_outputs(results, stamp, environment)
     return 0
 
 

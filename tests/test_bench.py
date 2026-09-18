@@ -10,6 +10,7 @@ need the real server live in test_model_e2e.py and skip when it is absent.
 from __future__ import annotations
 
 import json
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -20,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bench"))
 
 import bench as bench_mod  # noqa: E402
 import configs as cfg  # noqa: E402
+import env_record  # noqa: E402
 from llamacpp import (  # noqa: E402
     Client,
     MeasurementError,
@@ -352,3 +354,301 @@ class TestWriteOutputs:
         csv_text = (tmp_path / "run-fail-stamp.csv").read_text()
         assert "kv8" in csv_text
         assert "exited with code 1" in csv_text
+
+
+# --- runtime-environment record -------------------------------------------
+#
+# The point of these is the one property the old JSON did not have: two runs
+# must be distinguishable from their JSON alone. A path and a model filename
+# are not enough -- the released launcher is a 17,896-byte stub, and an A/B
+# compared the fat multi-arch release against a local gfx1201-only build and
+# blamed an 8-9% difference on a patch that was not the only variable.
+
+STUB = b"#!stub launcher, identical bytes in both builds\n"
+
+
+def _rocm_smi_json(command: list[str]) -> str:
+    """Canned rocm-smi output, shaped like the real thing on this box."""
+    if "--showproductname" in command:
+        return json.dumps(
+            {
+                "card0": {"Card Series": "AMD Radeon RX 9070 XT", "GFX Version": "gfx1201"},
+                "card1": {"Card Series": "AMD Ryzen 7 7700X 8-Core Processor"},
+            }
+        )
+    if "--showpids" in command:
+        return json.dumps({"system": {"PID1281": "llama-server, 1, 716824576, 0, unknown"}})
+    return json.dumps(
+        {
+            "card0": {
+                "Temperature (Sensor edge) (C)": "48.0",
+                "Temperature (Sensor junction) (C)": "54.0",
+                "Temperature (Sensor memory) (C)": "66.0",
+                "sclk clock speed:": "(243Mhz)",
+                "sclk clock level:": "S",
+                "mclk clock speed:": "(96Mhz)",
+                "Performance Level": "auto",
+                "VRAM Total Memory (B)": "17095983104",
+                "VRAM Total Used Memory (B)": "982188032",
+            }
+        }
+    )
+
+
+@pytest.fixture
+def env_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Keep the file-hash cache out of bench/results/ during tests."""
+    monkeypatch.setattr(env_record, "CACHE_PATH", tmp_path / ".env_cache.json")
+    return tmp_path
+
+
+@pytest.fixture
+def fake_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every external tool the recorder runs, faked. No rocm-smi, no GPU."""
+
+    def run(command: list[str], *_a: object, **_kw: object) -> subprocess.CompletedProcess:
+        command = [str(part) for part in command]
+        if command[0].endswith("rocm-smi"):
+            return subprocess.CompletedProcess(command, 0, _rocm_smi_json(command), "")
+        if command[0] == "modinfo":
+            field = command[2]
+            value = {
+                "filename": "/lib/modules/7.1.9-200.fc44.x86_64/amdgpu.ko.xz",
+                "vermagic": "7.1.9-200.fc44.x86_64 SMP preempt mod_unload",
+            }[field]
+            return subprocess.CompletedProcess(command, 0, value + "\n", "")
+        if command[0] == "hipconfig":
+            return subprocess.CompletedProcess(command, 0, "7.2.53211-e1a6bc5663\n", "")
+        if command[0].endswith("llama-server"):
+            return subprocess.CompletedProcess(
+                command, 0, "version: 0.2.0-dev (build 10685, commit abc)\n", ""
+            )
+        raise FileNotFoundError(command[0])
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+def _write_gguf(path: Path, *, arch: str = "qwen35", ctx: int = 262144, file_type: int = 141) -> Path:
+    """A minimal but byte-correct GGUF header, arrays and all."""
+
+    def string(text: str) -> bytes:
+        raw = text.encode()
+        return struct.pack("<Q", len(raw)) + raw
+
+    entries = [
+        ("general.architecture", 8, string(arch)),
+        (f"{arch}.context_length", 4, struct.pack("<I", ctx)),
+        ("general.file_type", 4, struct.pack("<I", file_type)),
+        # An array of strings, to prove arrays are skipped rather than misread.
+        ("tokenizer.ggml.tokens", 9, struct.pack("<IQ", 8, 3) + string("a") + string("bb") + string("ccc")),
+    ]
+    body = b"".join(
+        struct.pack("<Q", len(key)) + key.encode() + struct.pack("<I", vtype) + payload
+        for key, vtype, payload in entries
+    )
+    header = b"GGUF" + struct.pack("<I", 3) + struct.pack("<QQ", 0, len(entries))
+    path.write_bytes(header + body)
+    return path
+
+
+class TestEnvRecordProbes:
+    """Every probe is independent, and a dead one records null plus a reason."""
+
+    def test_a_missing_binary_records_null_and_a_reason(
+        self, tmp_path: Path, env_cache: Path, fake_tools: None
+    ) -> None:
+        record = env_record.collect(binary=str(tmp_path / "absent"), model=None)
+        assert record["binary"]["sha256"] is None
+        assert "not a file" in record["errors"]["binary.path"]
+        # The rest of the record still exists: one dead probe is not a dead run.
+        assert record["host"]["cpu"]
+        assert record["model"]["sha256"] is None
+
+    def test_a_failing_rocm_smi_does_not_break_the_record(
+        self, tmp_path: Path, env_cache: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        binary = tmp_path / "llama-server"
+        binary.write_bytes(STUB)
+
+        def boom(*_a: object, **_k: object) -> None:
+            raise FileNotFoundError("rocm-smi")
+
+        monkeypatch.setattr(subprocess, "run", boom)
+        record = env_record.collect(binary=str(binary), model=None)
+
+        assert record["machine_state"]["before"]["vram_used_mb"] is None
+        assert record["machine_state"]["before"]["temp_edge_c"] is None
+        assert any("rocm-smi" in reason for reason in record["errors"].values())
+        # File-backed probes are unaffected by a broken rocm-smi.
+        assert record["binary"]["sha256"]
+
+    def test_record_never_raises_when_everything_is_missing(
+        self, tmp_path: Path, env_cache: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def boom(*_a: object, **_k: object) -> None:
+            raise OSError("everything is broken")
+
+        monkeypatch.setattr(subprocess, "run", boom)
+        monkeypatch.setattr(env_record, "BUILD_SCRIPT", tmp_path / "absent.sh")
+        monkeypatch.setattr(env_record, "BUILD_DIR_CANDIDATES", (None,))
+        record = env_record.collect(binary=str(tmp_path / "nope"), model=str(tmp_path / "nope.gguf"))
+        assert record["binary"]["sha256"] is None
+        assert record["errors"]
+
+    def test_machine_state_parses_the_columns_it_needs(
+        self, tmp_path: Path, env_cache: Path, fake_tools: None
+    ) -> None:
+        state = env_record.machine_state()
+        assert state["gpu"] == "AMD Radeon RX 9070 XT"
+        assert state["gfx_target"] == "gfx1201"
+        assert state["vram_used_mb"] == pytest.approx(982188032 / 1024 / 1024, abs=0.05)
+        assert state["vram_total_mb"] == pytest.approx(17095983104 / 1024 / 1024, abs=0.05)
+        assert state["temp_edge_c"] == 48.0
+        assert state["sclk_mhz"] == 243.0
+        assert state["sclk_level"] == "S"
+        assert state["perf_level"] == "auto"
+        assert state["gpu_pids"] == [
+            {"pid": 1281, "name": "llama-server", "gpu": "1", "vram_bytes": 716824576}
+        ]
+
+
+class TestModelIdentity:
+    def test_reads_the_gguf_header_without_a_dependency(self, tmp_path: Path) -> None:
+        path = _write_gguf(tmp_path / "m.gguf")
+        info = env_record.read_gguf_metadata(path)
+        assert info["architecture"] == "qwen35"
+        assert info["n_ctx_train"] == 262144
+        assert info["file_type"] == 141
+        assert info["kv_count"] == 4
+        # An unknown fork-specific type is reported as the raw integer, not
+        # guessed from the filename.
+        assert info["file_type_name"] is None
+
+    def test_a_known_file_type_is_named(self, tmp_path: Path) -> None:
+        path = _write_gguf(tmp_path / "m.gguf", file_type=15)
+        assert env_record.read_gguf_metadata(path)["file_type_name"] == "MOSTLY_Q4_K_M"
+
+    def test_a_non_gguf_pack_records_the_reason(
+        self, tmp_path: Path, env_cache: Path, fake_tools: None
+    ) -> None:
+        path = tmp_path / "not.gguf"
+        path.write_bytes(b"this is not a GGUF file")
+        errors: dict[str, str] = {}
+        record = env_record.model_identity(str(path), errors)
+        assert record["gguf"] is None
+        assert record["sha256"], "the hash is still recorded when the header is unreadable"
+        assert "not a GGUF file" in errors["model.gguf"]
+
+
+class TestBuildRecipe:
+    def test_recipe_hash_tracks_the_cmake_flags(
+        self, tmp_path: Path, env_cache: Path, fake_tools: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        script = tmp_path / "build.sh"
+        script.write_text(
+            "cmake -S src -B build -G Ninja \\\n"
+            "    -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1201\n"
+        )
+        monkeypatch.setattr(env_record, "BUILD_SCRIPT", script)
+        monkeypatch.setattr(env_record, "BUILD_DIR_CANDIDATES", (None,))
+        binary = tmp_path / "llama-server"
+        binary.write_bytes(STUB)
+
+        lean = env_record.build_recipe(str(binary), {})
+        assert lean["source"] == "build_prism.sh"
+        assert "-DAMDGPU_TARGETS=gfx1201" in lean["flags"]
+        assert lean["script_sha256"]
+
+        # The confound this exists to catch: same patch, different ISA targets.
+        script.write_text(
+            "cmake -S src -B build -G Ninja \\\n"
+            "    -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1201;gfx1100\n"
+        )
+        fat = env_record.build_recipe(str(binary), {})
+        assert fat["recipe_hash"] != lean["recipe_hash"]
+
+    def test_a_build_tree_supplies_the_real_configuration(
+        self, tmp_path: Path, env_cache: Path, fake_tools: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        build = tmp_path / "build-ninja"
+        build.mkdir()
+        (build / "CMakeCache.txt").write_text(
+            "//comment\n"
+            "AMDGPU_TARGETS:UNINITIALIZED=gfx1201\n"
+            "GGML_HIP:BOOL=ON\n"
+            "CMAKE_BUILD_TYPE:STRING=Release\n"
+            "SOME_UNRELATED_DIR:PATH=/tmp\n"
+            "CMAKE_CXX_FLAGS-ADVANCED:INTERNAL=1\n"
+        )
+        binary = build / "llama-server"
+        binary.write_bytes(STUB)
+        monkeypatch.setattr(env_record, "BUILD_DIR_CANDIDATES", (build,))
+
+        recipe = env_record.build_recipe(str(binary), {})
+        assert recipe["source"] == "cmake_cache"
+        assert "AMDGPU_TARGETS=gfx1201" in recipe["flags"]
+        assert "GGML_HIP=ON" in recipe["flags"]
+        # Noise is filtered: unrelated cache keys and cmake's -ADVANCED markers.
+        assert not any("SOME_UNRELATED_DIR" in flag for flag in recipe["flags"])
+        assert not any("-ADVANCED" in flag for flag in recipe["flags"])
+
+
+class TestRunsAreDistinguishable:
+    def test_two_builds_of_the_same_stub_are_told_apart_by_their_shared_objects(
+        self, tmp_path: Path, env_cache: Path, fake_tools: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The measured confound, as a test.
+
+        Identical launcher bytes in `bin/llama-server`; different kernels in
+        `libggml-hip.so` beside it. Hashing the executable alone calls these two
+        runs identical.
+        """
+        monkeypatch.setattr(env_record, "BUILD_DIR_CANDIDATES", (None,))
+        monkeypatch.setattr(env_record, "BUILD_SCRIPT", tmp_path / "absent.sh")
+
+        records = []
+        for name, kernels in (("release", b"fat multi-arch kernels"), ("local", b"gfx1201 only")):
+            directory = tmp_path / name
+            directory.mkdir()
+            (directory / "llama-server").write_bytes(STUB)
+            (directory / f"libggml-hip.so").write_bytes(kernels)
+            (directory / "libggml.so").symlink_to("libggml-hip.so")
+            records.append(env_record.collect(str(directory / "llama-server"), None))
+
+        release, local = records
+        assert release["binary"]["sha256"] == local["binary"]["sha256"], "same stub"
+        assert release["binary"]["libs_sha256"] != local["binary"]["libs_sha256"]
+        # Symlinks to the same file are de-duplicated, not hashed twice.
+        assert len(release["binary"]["libs"]) == 1
+        assert json.dumps(release, sort_keys=True) != json.dumps(local, sort_keys=True)
+
+    def test_write_outputs_persists_the_environment(
+        self, tmp_path: Path, env_cache: Path, fake_tools: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(bench_mod, "RESULTS_DIR", tmp_path)
+        binary = tmp_path / "llama-server"
+        binary.write_bytes(STUB)
+        (tmp_path / "libggml-hip.so").write_bytes(b"kernels")
+        model = _write_gguf(tmp_path / "m.gguf")
+
+        environment = env_record.collect(str(binary), str(model))
+        env_record.close_machine_state(environment)
+        run = bench_mod.RunResult(
+            config="kv4", flags=[], ctx=8192, binary=str(binary), model=str(model)
+        )
+        bench_mod.write_outputs([run], "env-stamp", environment)
+
+        data = json.loads((tmp_path / "run-env-stamp.json").read_text())
+        assert data["environment"]["binary"]["sha256"]
+        assert data["environment"]["binary"]["libs"][0]["name"] == "libggml-hip.so"
+        assert data["environment"]["model"]["gguf"]["n_ctx_train"] == 262144
+        assert data["environment"]["runtime"]["rocm_version"] or data["environment"]["errors"]
+        assert data["environment"]["machine_state"]["after"] is not None
+        # The `host` block survives for readers of the old shape, probed.
+        assert data["host"]["gfx_target"] == "gfx1201"
+        assert data["runs"][0]["config"] == "kv4"
+
+    def test_the_host_block_is_no_longer_a_string_literal(self) -> None:
+        source = Path(bench_mod.__file__).read_text()
+        assert "AMD Ryzen 7 7700X" not in source
+        assert "Radeon RX 9070 XT" not in source
