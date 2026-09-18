@@ -34,7 +34,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import configs as cfg  # noqa: E402
 from bench import build_prompt  # noqa: E402
-from llamacpp import BenchError, Server, vram_used_mb  # noqa: E402
+from llamacpp import (  # noqa: E402
+    BenchError,
+    MeasurementError,
+    Server,
+    vram_used_mb,
+)
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 
@@ -108,6 +113,14 @@ def measure(client: Any, prompt: str, max_tokens: int) -> Attempt:
     reasoning = message.get("reasoning_content") or ""
     usage = body.get("usage") or {}
     timings = body.get("timings") or {}
+
+    # A setting that produced no tokens tells us nothing about reasoning cost,
+    # and Attempt defaults to ok=True, so it would otherwise be recorded as a
+    # successful measurement. Content is deliberately NOT required here: an
+    # empty `content` with tokens spent is exactly the phenomenon this
+    # benchmark exists to measure.
+    if not (usage.get("completion_tokens") or 0):
+        raise MeasurementError("setting produced no tokens")
 
     return Attempt(
         setting="",

@@ -34,7 +34,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import configs as cfg  # noqa: E402
 from bench import FILLER, build_prompt  # noqa: E402
-from llamacpp import BenchError, Client, Server, vram_used_mb  # noqa: E402
+from llamacpp import (  # noqa: E402
+    BenchError,
+    Client,
+    Server,
+    check_measurement,
+    vram_used_mb,
+)
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 
@@ -122,6 +128,10 @@ def run_agent_session(
             ttft_ms, timings = client.completion_stream(
                 prompt, n_predict=reply_tokens, cache_prompt=cache_prompt
             )
+            # A turn that generated nothing is a failed turn, not a fast one.
+            # Turn defaults to ok=True, so without this a zero-token reply
+            # would be reported as a successful measurement of 0 tok/s.
+            check_measurement(timings)
             turn = Turn(
                 index=index,
                 context_tokens=actual,
