@@ -87,8 +87,17 @@ REQUIRED_STRINGS = (
 )
 MIN_WHY_TEMPTING = 80
 MIN_FALSIFIER_RATIONALE = 80
-RUN_ID = re.compile(r"^(run|spec|reasoning|profile)-\d{8}-\d{6}$")
-CITE = re.compile(r"([A-Za-z0-9_./-]+\.(?:md|py|sh|jinja|toml))(?::(\d+))?")
+# Every harness that writes a results file must be here, or its runs cannot be
+# cited. `agent` was missing until agent_bench's first settled record — the
+# schema was written from the harness list and had silently omitted one. It is
+# now shared with the evidence index below, so the two cannot drift apart again.
+RUN_KINDS = ("run", "spec", "reasoning", "profile", "agent")
+RUN_ID = re.compile(rf"^({'|'.join(RUN_KINDS)})-\d{{8}}-\d{{6}}$")
+CITE = re.compile(r"([A-Za-z0-9_./-]+\.(?:md|py|sh|jinja|toml|log))(?::(\d+))?")
+
+# Cites under these prefixes are run artefacts, not documentation: the directory
+# is gitignored (.gitignore:19), so on a clone they legitimately do not exist.
+UNTRACKED_PREFIXES = ("bench/results/",)
 
 
 def _load() -> dict[str, Any]:
@@ -213,8 +222,9 @@ def _evidence_index() -> dict[str, Path]:
     index: dict[str, Path] = {}
     if not RESULTS_DIR.is_dir():
         return index
+    kinds = "|".join(RUN_KINDS)
     for path in RESULTS_DIR.iterdir():
-        m = re.fullmatch(r"(run|spec|reasoning)-(.+)\.json", path.name)
+        m = re.fullmatch(rf"({kinds})-(.+)\.json", path.name)
         if m:
             index[f"{m.group(1)}-{m.group(2)}"] = path
             index[m.group(2)] = path
@@ -247,22 +257,35 @@ def test_ids_are_unique_and_well_formed() -> None:
 
 
 def test_doc_cites_point_at_real_files_and_lines() -> None:
-    """Every path:line in doc_evidence must exist, so cites die with the docs."""
+    """Every path:line in doc_evidence must exist, so cites die with the docs.
+
+    A cite into bench/results/ is a run artefact rather than a doc — gitignored,
+    so on a clone it can only be checked when present. Such a cite is evidence,
+    but it cannot be a record's *only* documentation: one cite must land in a
+    tracked file, or the finding dies with the next `rm -rf bench/results`.
+    """
     for rec in RECORDS:
         cite = rec.get("doc_evidence", "")
-        found = False
+        tracked = 0
         for match in CITE.finditer(cite):
             target, line = match.group(1), match.group(2)
             path = REPO / target
-            assert path.exists(), f"{rec['id']}: doc_evidence cites missing file {target}"
-            found = True
+            if str(target).startswith(UNTRACKED_PREFIXES):
+                if not path.exists():
+                    continue
+            else:
+                assert path.exists(), f"{rec['id']}: doc_evidence cites missing file {target}"
+                tracked += 1
             if line:
                 n = len(path.read_text().splitlines())
                 assert int(line) <= n, (
                     f"{rec['id']}: {target}:{line} is past the end of the file ({n} lines) — "
                     "the cite has drifted"
                 )
-        assert found, f"{rec['id']}: doc_evidence contains no resolvable file cite"
+        assert tracked, (
+            f"{rec['id']}: doc_evidence has no cite into a tracked file — a gitignored "
+            "run artefact cannot be the only documentation of a finding"
+        )
 
 
 # ---------------------------------------------------------------------------

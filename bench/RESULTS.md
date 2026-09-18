@@ -190,14 +190,40 @@ arithmetic (~13 GFLOP/token against a ~40 ms step). It is the attention memory
 path at depth. See `docs/kernels.md` for the analysis and the experiment that
 would confirm it.
 
-## Prompt caching works, and matters more than any of this
+## Prompt caching works — by prefix matching, not by checkpoints
 
-Claude Code re-sends ~40K tokens of system prompt and tool schemas every turn,
-so without a cache every turn pays a full 40K prefill (~50 s at these rates).
-The cache demonstrably functions on this hybrid model — a pi SDK run reported
-`cacheRead: 2907` for a 15-token prompt — which is not a given, because the 48
-linear-attention layers carry recurrent state that a plain KV trim cannot
-rewind. That is what `--ctx-checkpoints` is for.
+An agent turn appends to the same growing prefix, so if the cache does not
+fire, every turn re-prefills the whole conversation. It fires. On a 4-turn
+session at `ctx 262144` (`agent_bench.py`, ledger
+`prompt-cache-works-via-lcp-not-checkpoints`):
+
+| turn | ctx | prefilled | TTFT | decode |
+|---|---|---|---|---|
+| 0 | 8,192 | 8,192 | 9,845 ms | 37.9 tok/s |
+| 1 | 10,112 | 2,436 | 3,153 ms | 37.0 tok/s |
+| 2 | 12,132 | 2,536 | 3,457 ms | 35.6 tok/s |
+| 3 | 14,152 | 2,536 | 3,624 ms | 33.9 tok/s |
+
+Turns 1-3 served ~79% of their prompt from cache (75.9 / 79.1 / 82.1%), so TTFT
+fell from ~9.8 s cold to ~3.4 s warm. As a projection rather than a measured
+counterfactual: at the observed ~734 tok/s warm prefill rate, re-prefilling
+turns 1-3 outright would have cost 13.8 / 16.5 / 19.3 s — 49.6 s against the
+10.2 s actually spent.
+
+The mechanism is LCP prefix matching, not checkpoint restore. The server log
+says `selected slot by LCP similarity, f_sim_best = 0.856`; it says
+`restored context checkpoint: 0` and `forcing full prompt re-processing: 0`
+times. That distinction matters, because this fork lacks upstream's hybrid
+`pos_min` fixes (PRs #23121, #24797), and a source-only reading of that gap
+predicts a full re-prefill every turn. The prediction is wrong for the append
+case: `--ctx-checkpoints` exists to **rewind** to an earlier position, which
+the 48 recurrent layers need because a plain KV trim cannot rewind their state.
+Appending never rewinds, so plain prefix matching carries it.
+
+Caveat: measured at ~14K actual context, not at 262K. Cache RAM was 8192 MiB
+and the prompt cache is what keeps a long agent session from paying the ~22 min
+cold full-window prefill (`decode-at-full-262k-window`) on every turn; whether
+LCP matching still holds at depth is untested.
 
 ## Things that did not work out
 

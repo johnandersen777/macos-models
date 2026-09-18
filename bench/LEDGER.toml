@@ -616,3 +616,27 @@ raw_run_ids = ["run-20260918-152507"]
 doc_evidence = "fork commits 112885d (patch) and 928b1ab (revert); docs/kernels.md roadmap item 1, now corrected"
 build = "same-recipe pair, both local gfx1201-only ninja+ccache builds: control 928b1ab, patched 112885d. NOTE: llama-server --version CANNOT tell these apart -- the commit string is baked at cmake CONFIGURE time, so both report build 7 / 928b1ab. Use the libggml-hip.so sha256, which differs (b847c1ed vs 5ccb8d56), not --version. bench/env_record.py hashes the shared objects for exactly this reason."
 date = "2026-09-18"
+
+[[finding]]
+id = "prompt-cache-works-via-lcp-not-checkpoints"
+status = "settled"
+verdict = "adopted"
+claim_kind = "effect"
+observation = "on a 4-turn session at ctx 262144, turn 0 prefilled 8192 tokens (cold TTFT 9845 ms) while turns 1-3 prefilled only 2436/2536/2536 of 10112/12132/14152 tokens -- about 7.7K tokens served from cache each turn, warm TTFT 3153-3624 ms, warm decode 33.9-37.0 tok/s, turn total ~4.2 s"
+mechanism = "the server reuses the longest common prefix across requests (log: 'selected slot by LCP similarity, f_sim_best = 0.856'), which is exactly the access pattern an agent turn produces -- each turn appends to the same growing prefix. --ctx-checkpoints is NOT the mechanism here and is not needed for it: checkpoints exist to REWIND to an earlier position, which a hybrid model needs because its 48 recurrent layers carry state a plain KV trim cannot rewind. Appending never rewinds, so plain prefix matching suffices."
+workload_class = "agent-turn"
+effect_pct = 79.0
+ci95 = [75.0, 83.0]
+interval_basis = "The effect is the share of each warm turn's prompt served from cache instead of prefilled: 75.9% / 79.1% / 82.1% on turns 1-3, mean 79.0%. That is a direct read of the per-turn prefilled-token counts, not a counterfactual. The interval is the spread across those three turns widened by the harness MDE at n=1 (3.6%), so it covers run-to-run variation but not the untested question of whether LCP matching holds at 262K rather than the ~14K measured here. The TTFT saving (9.8 s cold -> 3.4 s warm) is larger than this number alone implies because prefill and decode overlap differently at depth; the ~49.6 s vs 10.2 s projection in bench/RESULTS.md is arithmetic from the warm prefill rate, and is labelled there as a projection."
+why_tempting = "The research review predicted this was the largest unexploited win -- potentially 2-5x per-turn wall-clock -- on the grounds that upstream's hybrid pos_min fixes (PRs #23121, #24797) are absent from this fork, so checkpoint restore would silently fail and every turn would re-prefill. The premise was checked only in the source. It is true that the fixes are absent, and true that 'restored context checkpoint' never fires (0 occurrences); the conclusion still does not follow, because the mechanism that carries the append case was never broken."
+n_per_arm = 1
+mde_pct = 3.6
+falsifier = "python3 bench/agent_bench.py --configs kv4 --ctx 262144 --system-tokens 8192 --turns 4 --max-seconds 200"
+falsifier_rationale = "The claim is that prefix reuse, not checkpoints, carries the append case -- so disabling it should make warm turns as expensive as the cold one. If a run with cache_prompt off still shows warm TTFT near 3.5 s rather than ~10 s, the reuse came from somewhere else and this record's mechanism is wrong. (agent_bench exposes this as --no-cache.)"
+falsifier_parser = "agent_bench.py"
+replication_cmd = "python3 bench/agent_bench.py --configs kv4-cache --ctx 262144 --system-tokens 8192 --turns 4 --max-seconds 200"
+replication_parser = "agent_bench.py"
+raw_run_ids = ["agent-20260918-152824"]
+doc_evidence = "bench/RESULTS.md:193 (the table) and bench/results/agent-kv4-cache-ctx262144.log:24 — the first of three LCP-similarity lines (24/31/38, f_sim_best 0.809/0.833/0.856), and zero occurrences of both 'restored context checkpoint' and 'forcing full prompt re-processing' anywhere in that 45-line log"
+build = "llama-prism-b10685-7dffb15 (PrismML ROCm release); kv4-cache = -ctk/-ctv q4_0 --cache-ram 8192 --ctx-checkpoints 32 --cache-idle-slots"
+date = "2026-09-18"
