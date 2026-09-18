@@ -160,6 +160,28 @@ check "modelscope's INTENT_CTX matches the launcher's default" \
 check "AGENTS.md states the goal at that same context" \
     "yes" "$(grep -q "CTX_SIZE=$LAUNCH_CTX" "$REPO_DIR/AGENTS.md" && echo yes || echo no)"
 
+
+# profile_kernels.sh must not let backend.sh's exported KV_TYPE leak into its
+# own flags. It did: `KV_TYPE="${KV_TYPE:-q4_0}"` after sourcing backend.sh is
+# dead code, so the profiler silently ran with `-ctk auto`, which llama-bench
+# has no concept of. Every phase failed, and the only reason it was caught is
+# that llama-bench rejects the value loudly. A silently-wrong KV type would
+# have been much worse -- it would have profiled the wrong cache.
+PROF_OUT="$(PROFILE_KV_TYPE=auto "$REPO_DIR/bench/profile_kernels.sh" 2>&1)"
+PROF_RC=$?
+check "profile_kernels.sh refuses PROFILE_KV_TYPE=auto rather than passing it to llama-bench" \
+    "2" "$PROF_RC"
+check "profile_kernels.sh explains why auto is refused" \
+    "1" "$(printf '%s' "$PROF_OUT" | grep -c 'not expressible in llama-bench')"
+
+# The variable must NOT be the exported launcher name, or a caller who sets
+# KV_TYPE=auto silently changes what gets profiled.
+# Anchor on ^KV_TYPE= (an actual assignment at line start), not the whole
+# file: the script's own comment quotes the broken pattern while explaining it.
+check "profile_kernels.sh does not assign its KV type from the exported KV_TYPE" \
+    "0" "$(grep -c '^KV_TYPE=' "$REPO_DIR/bench/profile_kernels.sh")"
+check "profile_kernels.sh defines its own PROFILE_KV_TYPE default" \
+    "1" "$(grep -c 'PROFILE_KV_TYPE="${PROFILE_KV_TYPE:-' "$REPO_DIR/bench/profile_kernels.sh")"
 echo
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

@@ -8,7 +8,7 @@ prefill into what it calls decode shares.
 ## Measured: the two KV arms run different kernels, and 6x different attention
 
 **`which-fa-kernel-each-kv-type-runs` is settled, and the static reading was
-right.** `bench/profile_kernels.sh` now takes `KV_TYPE`, and both arms were
+right.** `bench/profile_kernels.sh` now takes `PROFILE_KV_TYPE`, and both arms were
 profiled at the same depth with a third `fill` phase added so the depth prefill
 can be subtracted instead of identified by hand
 (`profile-20260918-153312` q4_0, `profile-20260918-153519` f16):
@@ -262,7 +262,7 @@ so it does not by itself establish a per-byte dequantise cost, and the GQA
 grouping fix at `docs/kernels.md:208-215` is a first-class target again rather
 than a footnote. This is a static reading of the selector; the one run that
 would make it a measurement is a decode profile with `-ctk f16 -ctv f16`,
-**TAKEN — confirmed.** `KV_TYPE=f16 ./bench/profile_kernels.sh` shows
+**TAKEN — confirmed.** `PROFILE_KV_TYPE=f16 ./bench/profile_kernels.sh` shows
 `flash_attn_tile<256,256,1,2>` at decode, so this reading is confirmed rather
 than inferred; see the measured table at the top of this file. The record
 `which-fa-kernel-each-kv-type-runs` is no longer open.

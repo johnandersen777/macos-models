@@ -27,6 +27,34 @@ LLAMACPP_BIN="$(resolve_llamacpp_bin)"
 BENCH_BIN="$(dirname "$LLAMACPP_BIN")/llama-bench"
 MODEL="${1:-$REPO_DIR/models/Ternary-Bonsai-2-27B-PQ2_0.gguf}"
 
+# KV flags match the serving config, so we profile the kernels we actually run
+# at full context rather than the f16 defaults.
+#
+# The KV type is overridable because the q4_0-vs-f16 A/B is confounded with
+# kernel *selection* (docs/decode-budget.md): quantised K/V takes the VEC
+# kernel unconditionally, while f16 falls through to TILE, which has a
+# GQA-grouped column mode that VEC lacks. Profiling f16 is what separates
+# "q4_0 is slow because it dequantises" from "q4_0 is slow because it runs a
+# different kernel" -- two different projects.
+#   PROFILE_KV_TYPE=f16 ./bench/profile_kernels.sh
+#
+# NOT named KV_TYPE: backend.sh (sourced above) owns that name for the
+# launcher's "widest type that fits" rule and *exports* it, so
+# KV_TYPE="${KV_TYPE:-q4_0}" here is dead code -- it silently inherits "auto".
+# llama-bench has no "auto", so that mistake fails every phase with
+# "invalid parameter for argument: -ctk" rather than doing the wrong thing
+# quietly, which is the only reason it was caught.
+#
+# Validated before the tool checks so a bad value fails immediately, and so a
+# test can exercise it on a box without rocprofv3.
+PROFILE_KV_TYPE="${PROFILE_KV_TYPE:-q4_0}"
+if [ "$PROFILE_KV_TYPE" = "auto" ]; then
+    echo "PROFILE_KV_TYPE=auto is not expressible in llama-bench (it has no 'auto')." >&2
+    echo "Name a type explicitly: f16, q8_0, q4_0." >&2
+    exit 2
+fi
+COMMON=(-m "$MODEL" -ngl 99 -fa on -ctk "$PROFILE_KV_TYPE" -ctv "$PROFILE_KV_TYPE" -r "${REPS:-3}")
+
 [ -x "$BENCH_BIN" ] || { echo "llama-bench not found next to $LLAMACPP_BIN" >&2; exit 1; }
 [ -f "$MODEL" ] || { echo "model not found: $MODEL" >&2; exit 1; }
 command -v rocprofv3 >/dev/null || { echo "rocprofv3 not found (install rocm-profiler)" >&2; exit 1; }
@@ -34,19 +62,6 @@ command -v rocprofv3 >/dev/null || { echo "rocprofv3 not found (install rocm-pro
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="$REPO_DIR/bench/results/profile-$STAMP"
 mkdir -p "$OUT"
-
-# KV flags match the serving config, so we profile the kernels we actually run
-# at full context rather than the f16 defaults.
-#
-# KV_TYPE is overridable because the q4_0-vs-f16 A/B is confounded with kernel
-# *selection* (docs/decode-budget.md:132): quantised K/V takes the VEC kernel
-# unconditionally, while f16 falls through to TILE, which has a GQA-grouped
-# column mode that VEC lacks. Running this with KV_TYPE=f16 is the one
-# measurement that separates "q4_0 is slow because it dequantises" from "q4_0
-# is slow because it runs a different kernel" -- two different projects.
-#   KV_TYPE=f16 ./bench/profile_kernels.sh
-KV_TYPE="${KV_TYPE:-q4_0}"
-COMMON=(-m "$MODEL" -ngl 99 -fa on -ctk "$KV_TYPE" -ctv "$KV_TYPE" -r "${REPS:-3}")
 
 run_phase() {
     local name="$1"; shift
@@ -140,7 +155,7 @@ fi
 if ! run_phase decode -p 0 -n 128 -d "$DEPTH" "${COMMON[@]}" 2>&1 | tee "$OUT/decode-summary.txt"; then
     echo "decode phase failed" >&2
 fi
-printf 'kv_type=%s depth=%s reps=%s\n' "$KV_TYPE" "$DEPTH" "${REPS:-3}" >"$OUT/knobs.txt"
+printf 'kv_type=%s depth=%s reps=%s\n' "$PROFILE_KV_TYPE" "$DEPTH" "${REPS:-3}" >"$OUT/knobs.txt"
 
 echo
 echo "profile written to $OUT"

@@ -507,7 +507,7 @@ own authors measured **+1.26%**.
 
 **2. SOLVED, and it was the right suspicion.** This item predicted statically
 that the two KV arms of the central A/B run different FA kernels. Profile
-`KV_TYPE=f16 ./bench/profile_kernels.sh` now confirms it at decode:
+`PROFILE_KV_TYPE=f16 ./bench/profile_kernels.sh` now confirms it at decode:
 q4_0 runs `flash_attn_ext_vec<256,1,Q4_0,Q4_0>` with `ncols2 = 1` (no
 grouping), f16 runs `flash_attn_tile<256,256,1,2>` with `ncols2 = 2` (two Q
 heads per K/V read). Both make 2032 decode-attention calls and the weight GEMV
