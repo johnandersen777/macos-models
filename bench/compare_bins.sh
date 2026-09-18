@@ -38,6 +38,9 @@ MAX_SECONDS="${MAX_SECONDS:-180}"
 
 run_one() {
     local label="$1" bin="$2"
+    # Drop label and bin so "$@" is exactly the caller's extra bench.py args;
+    # without this the label and binary path get forwarded as arguments.
+    shift 2
     echo "=== $label ===" >&2
     echo "    $bin" >&2
     BENCH_BIN="$bin" python3 bench/bench.py \
