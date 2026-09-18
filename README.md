@@ -1,7 +1,7 @@
 # local-models
 
 Run **prism-ml/Ternary-Bonsai-2-27B** locally, fully offline, at the **full
-262,144-token context window**, and drive Claude Code or the pi coding agent
+262,144-token context window**, and drive the pi coding agent (or Claude Code)
 against it.
 
 This repo exists to hold one hard-won configuration: a 27B-class reasoning
@@ -20,10 +20,12 @@ Measured on this box (AMD RX 9070 XT, 16 GB, ROCm 7.2.1):
 | Decode | 44 tok/s empty context, 38 at 8K, 25 at 32K |
 | Prefill | ~880 tok/s at 8K, ~450 at 76K |
 
-Decode falls off as the context fills, and prefill falls off faster still —
-for a coding agent the prompt cache matters more than any of these raw rates,
-because Claude Code re-sends ~40K tokens of system prompt and tool schemas on
-every single turn. Full curve and the reasoning: [bench/RESULTS.md](bench/RESULTS.md).
+Decode falls off as the context fills, and prefill falls off faster still — so
+for an agent, thinking control and the prompt cache matter more than any of
+these raw rates. Claude Code re-sends a measured **33,301-token** system
+prompt and tool schema block on every turn; at ~670 tok/s prefill that is ~50 s
+per turn unless the cache serves it. Full curve and reasoning:
+[bench/RESULTS.md](bench/RESULTS.md).
 
 ## Architecture
 
