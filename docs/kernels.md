@@ -235,6 +235,16 @@ inflated and llama-bench's own tok/s under the profiler is meaningless.
 | `gated_delta_net_cuda` | ~2% | ~5% |
 | `fwht_cuda_block<1024, 256>` | ~3% | ~1% |
 
+> **The depth-32K column is not a decode breakdown — do not read it as one.**
+> `-d 32768` prefills 32,768 tokens *inside the same trace*
+> (`profile_kernels.sh:117`), and **58.6% of that trace is that prefill**. The
+> tile row is prefill by construction: 1,024 calls = 64 chunks x 16 attention
+> layers, and 64 x 512 = 32,768 exactly. The GEMV row is trustworthy in
+> *absolute* terms (6,207 ms at depth 0 vs 6,184 ms at 32K -- identical work,
+> identical time) but not as a share. See `docs/decode-budget.md` for the
+> corrected budget; the depth-0 column below is fine (its per-step kernel time,
+> 23.2 ms, matches the real 22.7 ms step).
+
 Two things follow.
 
 **Attention becomes the dominant cost as context fills** — ~6% at depth 0
@@ -565,23 +575,79 @@ upside -- but also the most expensive to pursue. It is worth more than any
 GEMV work if prefill (not decode) is what an agent turn spends its time on,
 which item 3 above decides.
 
-**9. Rejected, with reasons.** LUT/table dequant (T-MAC, LUT-GEMM) is measured
-*slower* on GPU -- 2.34x/1.87x/1.75x longer than dequant kernels for
-W4/W2/W1 on A100 -- because the trick is a register-file byte shuffle no GPU
-has; T-MAC is CPU-only. WMMA at M=1 wastes 15/16 of the tile, and `MMA_F16`
-sets `need_f16_K/V`, materialising an f16 copy of the whole KV cache per op
-(~17 GB at 262144), so it cannot serve the full-context goal.
-`GGML_HIP_MMQ_MFMA` is CDNA-only and inert here. Bit-plane popcount is not
-proposed by either BitNet paper (zero hits for popcount/xor/bitwise).
-`__builtin_prefetch` is a **no-op** on gfx1201 -- AMD prefetch needs
-`__builtin_amdgcn_flat_prefetch` and friends.
+**11. The platform layer: one live lead, and it is verification, not a knob.**
+HIP graphs are **not** gated off -- `GGML_HIP_GRAPHS` defaults **ON**
+(`ggml/CMakeLists.txt:218`), is compiled in (`ggml-hip/CMakeLists.txt:109-110`)
+and the shipped `libggml-hip.so` links `hipGraphLaunch`/`hipGraphInstantiate`
+(undefined symbols, i.e. real calls). The open question is whether capture
+*engages*: `ggml-cuda.cu:4545-4570` needs two consecutive identical node
+property sets, and the `uid` fast-path never fires because llama.cpp never
+assigns `cgraph->uid`, so a full memcmp runs every token. Community RDNA4
+measurement (discussion #21043, R9700) reports up to +10% decode from graphs
+being on. Falsifier -- one env var, no rebuild:
 
-**10. The honest framing.** Retrieval beats stuffing: Aider's PageRank repo-map
+```bash
+GGML_CUDA_DISABLE_GRAPHS=1 python3 bench/bench.py --configs kv16 --ctx 32768 --prompts 0 --reps 3
+```
+
+Within the MDE means the graph mechanism is dead for decode. Otherwise
+everything else on the platform list is myth or already exhausted:
+`HSA_OVERRIDE_GFX_VERSION` is actively wrong here (gfx1201 is native);
+`AMD_SERIALIZE_KERNEL`/`HIP_LAUNCH_BLOCKING` only serialise; `ROCBLAS_*`
+affects prefill BLAS only; ReBAR is already fully on (PCI region 0 = 16G);
+`HSA_*` vars are unset today. **Memory clock is already at its top DPM level**
+(`pp_dpm_mclk` shows `5: 1258Mhz *`), which kills the "SMU is capping MCLK"
+theory before anyone spends a reboot on it -- though re-read it *during* a
+decode run before calling it closed. Footgun: this box has two AMD GPUs, and
+**`rocm-smi`'s GPU[0] is the 9070 XT, which is `card1` in DRM numbering**
+(`card0` is the Raphael iGPU). Any DPM command written to `card0` hits the
+iGPU. Also worth one read-only look, because it tests this page's own premise:
+actual DRAM traffic per token (`watch -n0.5 rocm-smi --showmemuse` under load).
+If it shows ~590 GB/s the model is moving ~13 GB/token and the "we are at 50%
+of peak" framing was itself the error.
+
+**12. `-ub` neutrality is scoped to LARGE ub, and small ub is both untested
+and already anomalous.** `engine-flag-defaults-neutral` (`LEDGER.toml:89`) is
+honest about its scope but the scope is easy to miss: the sweep covered
+`-ub 1024`, `-b 2048 -ub 512` and the default, and **never tested `-ub 128` or
+`-ub 256`**. Those are exactly the values the 262K configurations reach for
+(`kv16-small`, `kv4` at `-b 512 -ub 128`), and there is already an open,
+unexplained **26.4% decode drop** at `-b 512 -ub 128` (`kv8-small-decode-anomaly`,
+`LEDGER.toml:479`: 25.31 vs 34.38 tok/s with identical KV type). A third-party
+RDNA4 report describes a decode cliff in the `-ub` 65-256 band on a hybrid
+GDN+attention model -- structurally the same layer mix -- though measured on
+Vulkan/RADV, not ROCm, so it may not transfer. Cheap to settle and it changes
+which config the 262K recommendation should use. Falsifier:
+`python3 bench/bench.py --configs kv16,kv16-small --ctx 32768 --prompts 32534 --reps 3`.
+
+**13. Rejected, with reasons.** LUT/table dequant (T-MAC, LUT-GEMM) is measured
+*slower* on GPU -- 2.34x/1.87x/1.75x longer than dequant kernels for
+W4/W2/W1 on A100. The recorded reason ("a register-file byte shuffle no GPU
+has") is imprecise: RDNA4 **does** have a byte-granular permute (`v_perm_b32` /
+`__builtin_amdgcn_perm`) and this fork already uses it to implement the 2-bit
+symbol LUT (`vecdotq.cuh:696-704`). What the ISA lacks is a *bit-field gather*
+for sub-byte fields; the 8 ALU ops in `q2_0_symbols4_hip` are that manual
+gather, and they dominate the unpack. The rejection stands; the reason on file
+did not. WMMA at M=1 wastes 15/16 of the tile, and `MMA_F16` sets
+`need_f16_K/V`, materialising an f16 copy of the whole KV cache per op (~17 GB
+at 262144) -- though note that copy is guarded by `K->type != GGML_TYPE_F16`
+(`fattn-common.cuh:68`), so TILE is free when the cache is already f16.
+`GGML_HIP_MMQ_MFMA` is CDNA-only and inert here. RDNA4 has no native FP4
+matmul (that is CDNA4), so MXFP4/NVFP4 here is a bytes-only win running an
+int8/dp4a fallback. Bit-plane popcount is not proposed by either BitNet paper.
+`__builtin_prefetch` is a **no-op** on gfx1201 -- AMD prefetch needs
+`__builtin_amdgcn_flat_prefetch` and friends. No sub-2.13-bpw format is worth
+pursuing *for speed*: `PTQ1_0` is only 17.5% narrower, ~30% of the step is
+format-independent, and unpack cost per *byte* rises as format width falls.
+
+**14. The honest framing.** Retrieval beats stuffing: Aider's PageRank repo-map
 reached 26.3% SWE-bench Lite with a ~1K-token map, and long-context quality
 degrades well before retrieval fails (RULER, NoLiMa, Chroma context-rot). The
 262K window is a capability to keep in reserve rather than the default for
 agent work -- capping it is a ~65% decode and ~2x prefill win for a config
-change, and it is also where quality is best.
+change, and it is also where quality is best. Everything in this list is a
+single-digit-percent change to decode; only items 1-3 change the shape of the
+cost curve.
 
 ## Rule for any change here
 
