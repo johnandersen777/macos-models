@@ -62,7 +62,23 @@ step), and the slope is **linear**, not superlinear — fitting a quadratic term
 to the two deltas gives a negative coefficient. So there is a constant
 amplification factor, and it is 6.
 
-### The cause: the vec kernel has no GQA grouping
+### First conclusion, since refuted
+
+A source analysis suggested the cause was the vec kernel's missing GQA
+grouping: `launch_fattn<D,1,1>` hardcodes `ncols2 = 1` (`fattn-vec.cuh:543`)
+and the kernel indexes K/V per Q head (`K += nb12*(head / gqa_ratio)`,
+`fattn-vec.cuh:110`), so with GQA 24:4 six sibling blocks each stream the same
+KV rows — 6x the KV traffic. The bandwidth arithmetic closed neatly
+(18 KiB/token x 6 ≈ 211-244 GB/s, the same ceiling the GEMV path reaches).
+
+**The measurement refutes it as the dominant cause.** At 32,534 tokens, f16 KV
+moves ~3.5x the bytes of q4_0 and is **65% faster**, not slower. The GQA
+amplification is still real — but it applies identically to the f16 path
+(same kernel, same `ncols2 = 1`, same 6x), so it cannot be what distinguishes
+them. Whatever the limiter is scales with *quantisation of the cache*, not with
+the bytes it moves.
+
+### The actual cause: per-byte cost in the quantised KV path
 
 Batch-1 decode runs `flash_attn_ext_vec` (`fattn.cu:570`), selected at
 `fattn.cu:527-531`. Trace for this model's shape (head_dim 256, 24 Q heads,
@@ -83,11 +99,21 @@ KV rows** through separate blocks. The tile kernel does have this optimisation
 has no GQA-grouping mode at all. Nothing on the quantized-KV branch consults
 `gqa_opt_applies`, unlike every other branch of `ggml_cuda_get_best_fattn_kernel`.
 
-The bandwidth arithmetic closes: logical KV is 18 KiB/token (16 layers x 4 KV
-heads x 2 x 256 dim x 0.5625 B); multiply by 6 and the implied DRAM rate is
-211-244 GB/s — the same ceiling the GEMV path already reaches at 318 GB/s. The
-extra worsening with depth is cache: the per-layer KV slice is 9.4 MB at 8K but
-37.7 MB at 32K, so the sibling re-reads stop being absorbed.
+Narrowed by measurement to the q4_0 load path. The prime suspect, and it is a
+small one: `ggml_cuda_memcpy_1<sizeof(int), 2>` (`fattn-common.cuh:166`, via
+`common.cuh:792-812` with `nb_per_cpy = alignment = 2`) compiles to **two
+16-bit loads rather than one 32-bit load**, plus a separate half load for
+`K_q4_0[ib].d` (`:173`). V goes through `dequantize_V_q4_0<half, 4>`
+(`fattn-common.cuh:409-418`), two 16-bit loads per four values. On RDNA,
+`nthreads_KQ = 2` (`fattn-vec.cuh:76-77`) makes that ~96 memory instructions
+per thread per 144-byte K row.
+
+f16 avoids all of it by using wide `half2` loads
+(`vec_dot_fattn_vec_KQ_f16`), which is the whole of its 65% advantage. A
+Fermi estimate of the q4_0 instruction count (~6x10^8 memory ops/step) lands at
+1-2 ms against the ~17 ms observed gap, so treat the exact mechanism as
+unconfirmed until `rocprofv3` says otherwise — but the *direction* is settled
+by the A/B, and it points at load width, not at traffic.
 
 ### Ruled out: the linear/SSM layers
 
@@ -101,34 +127,43 @@ GDN state is fixed-size because `mem_size = n_seq_max = 1` with `-np 1`
 
 ### The change to try
 
-Give the vec kernel a GQA-grouped column mode so one block covers all
-`gqa_ratio` Q heads sharing a KV head — K/V traffic divided by 6. Roughly 20
-lines in `fattn-vec.cuh` (template flag; head-stride Q indexing; make the mask
-term head-independent; dispatch when `gqa_opt_applies`) plus a template
-instance for `DKQ=256, Q4_0, Q4_0`.
+Not to be attempted until `./bench/profile_kernels.sh` confirms where the
+decode time actually sits — the first hypothesis here was confident, elegant,
+and wrong, which is the argument for profiling before editing.
 
-Predicted: the ~17 ms KV term at 32K falls to ~3-5 ms, TG 25.1 → ~35-38 tok/s.
+If the profiler puts the time in the q4_0 K/V load path, the change is to
+widen those loads in the vec flash-attention kernel:
+
+1. `fattn-common.cuh:166` — make the K copy `sizeof(int)`-wide instead of
+   `nb_per_cpy = 2`, and load `K_q4_0[ib].d` (`:173`) as part of the same
+   transaction rather than a separate half load.
+2. `fattn-common.cuh:409-418` — widen `dequantize_V_q4_0<half, 4>`'s loads
+   (two 16-bit per four values today) to 32-bit where alignment permits.
+3. Re-check `nthreads_KQ` (`fattn-vec.cuh:76-77`) afterwards; fewer, wider
+   loads per thread changes the right thread count.
+
+The GQA grouping described below is still a genuine 6x in the code and may
+become worth doing *after* the load width is fixed — fixing a 6x amplification
+on an already-fast path is worth more than on a path dominated by something
+else. Recorded in case it is useful later: give the vec kernel a GQA-grouped
+column mode so one block covers all `gqa_ratio` Q heads sharing a KV head
+(template flag in `fattn-vec.cuh`; head-stride Q indexing at `:209`, `:222`;
+make the mask term head-independent at `:280-281`; dispatch when
+`gqa_opt_applies`, mirroring `fattn-tile.cuh:1253` and `:1298-1312`).
 
 **Do not instead force `BEST_FATTN_KERNEL_TILE`.** `fattn.cu:551-555` sets
 `need_f16_K/V` for TILE and MMA, and `fattn-common.cuh:1022-1083` then
 materialises an f16 copy of the entire KV cache *on every op* — ~4.9 GB/step at
 32K against the current 3.6 GB.
 
-### Discriminate before writing any kernel
-
-Two candidates predict the same symptom: traffic amplification (above) and a
-per-byte cost in the q4_0 dot itself (`ggml_cuda_memcpy_1<sizeof(int), 2>`
-compiles to two 16-bit loads rather than one 32-bit, `fattn-common.cuh:166`).
-The GQA change only pays off if traffic dominates:
+### The A/B that settled it
 
 ```bash
-# f16 KV doubles the bytes but uses wide half2 loads. If q4_0 is not
-# proportionally faster, per-byte cost dominates and the GQA patch won't pay.
 python3 bench/bench.py --configs kv16,kv8,kv4 --ctx 32768 --prompts 32768 --reps 1
-
-# Direct attribution of decode time per kernel.
-./bench/profile_kernels.sh
 ```
+
+f16 is fastest despite the most bytes, which is what refuted the traffic
+theory. Run `./bench/profile_kernels.sh` next for direct attribution.
 
 ## Recipe: attribute GPU time
 

@@ -50,13 +50,19 @@ fi
 PORT="${LLAMACPP_PORT:-12434}"
 CTX_SIZE="${CTX_SIZE:-262144}"
 GPU_OFFLOAD="${GPU_OFFLOAD:-999}"
-KV_TYPE="${KV_TYPE:-q4_0}"
+KV_TYPE="${KV_TYPE:-auto}"
 THINKING="${THINKING:-on}"
 REASONING_BUDGET="${REASONING_BUDGET:-}"
 REASONING_EFFORT="${REASONING_EFFORT:-}"
 THREADS="${THREADS:-}"
 LLAMACPP_EXTRA="${LLAMACPP_EXTRA:-}"
 ALIAS="${MODEL_ALIAS:-ternary-bonsai-2-27b}"
+
+# Resolve "auto" to the widest KV cache type this context can afford. See
+# resolve_kv_type in scripts/lib/backend.sh for why smaller is slower here.
+if [ "$KV_TYPE" = "auto" ]; then
+    KV_TYPE="$(resolve_kv_type "$CTX_SIZE")"
+fi
 
 if [ -z "$MODEL" ] || [ ! -f "$MODEL" ]; then
     echo "no .gguf in $REPO_DIR/models — run: uv run --with huggingface_hub python3 scripts/download_model.py" >&2

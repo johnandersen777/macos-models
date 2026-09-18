@@ -23,7 +23,39 @@ shown in `bench/README.md`.
 PrismML's published `PQ2_0` figures on an RTX 5060 Ti 16 GB (CUDA) are TG 44.4
 / PP 1029. This card matches it on short-context decode and beats it on prefill.
 
-## Every tuning knob is neutral
+## The KV cache type is the biggest engine lever
+
+Measured at a fixed 32,534-token context, same server and prompt:
+
+| KV type | TG tok/s | VRAM |
+|---|---:|---:|
+| `f16` | **41.4** | 10291 MB |
+| `q8_0` | 34.4 | 9416 MB |
+| `q4_0` | 25.1 | 8977 MB |
+
+**The smaller cache is the slower one** — a 65% decode difference between f16
+and q4_0, in the opposite direction to the byte counts. The quantised attention
+path costs more per byte than the bytes it saves, so the win is not in moving
+less data but in avoiding the q4_0 dequantise path.
+
+This also refutes the obvious explanation for the context slope. If decode were
+limited by KV *traffic*, f16 — which moves ~3.5x the bytes of q4_0 — would be
+much slower, not much faster. The limiter is per-byte cost in the quantised
+path. (`docs/kernels.md` has the kernel-level account.)
+
+So take the widest type that fits:
+
+| Context | Type | Why |
+|---|---|---|
+| ≤ 65536 | `f16` | fits, and is fastest |
+| ≤ 131072 | `q8_0` | f16 OOMs above 131072 |
+| up to 262144 | `q4_0` | **q8_0 and f16 both OOM at 262144** |
+
+`KV_TYPE` defaults to `auto` and resolves against `CTX_SIZE`
+(`resolve_kv_type` in `scripts/lib/backend.sh`). The 262K window really does
+force q4_0 and its ~25 tok/s; shorter sessions do not have to pay that.
+
+## The rest of the tuning knobs are neutral
 
 Screen at 8192-token prompt, `--ctx 32768`, 1 rep each (`-` = no change):
 
@@ -37,8 +69,9 @@ Screen at 8192-token prompt, `--ctx 32768`, 1 rep each (`-` = no change):
 | `kv4-bs` (backend sampling) | 831.9 | 37.9 |
 | `kv4-ngram` (ngram speculation) | 832.9 | 37.8 |
 
-Spread is under 2% — inside run-to-run noise. **The defaults are already
-optimal**; there is no flag to turn here.
+Spread is under 2% — inside run-to-run noise. Note this screen held the KV type
+at q4_0; the KV type itself is emphatically *not* neutral (see above). Beyond
+that lever, there is no flag to turn here.
 
 Two of these were expected to help and did not:
 

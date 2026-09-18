@@ -40,8 +40,21 @@ check "rocm defaults to the PQ2_0 pack" \
 check "rocm model repo is the PrismML pack" \
     "prism-ml/Ternary-Bonsai-2-27B-gguf" "$(probe 'echo "$DEFAULT_MODEL_REPO"')"
 
-check "rocm quantises the KV cache (f16 KV cannot hold 262K)" \
-    "q4_0" "$(probe 'echo "$KV_TYPE"')"
+check "rocm leaves the KV type to be resolved from the context size" \
+    "auto" "$(probe 'echo "$KV_TYPE"')"
+
+# The KV type is the biggest decode lever, and the mapping is counter-intuitive
+# (smaller cache = slower), so pin the boundaries.
+check "short contexts get f16 KV" \
+    "f16" "$(probe 'resolve_kv_type 32768')"
+check "exactly 65536 still gets f16" \
+    "f16" "$(probe 'resolve_kv_type 65536')"
+check "just past 65536 steps down to q8_0" \
+    "q8_0" "$(probe 'resolve_kv_type 65537')"
+check "exactly 131072 still gets q8_0" \
+    "q8_0" "$(probe 'resolve_kv_type 131072')"
+check "the full window is forced to q4_0 (q8_0 OOMs at 262144)" \
+    "q4_0" "$(probe 'resolve_kv_type 262144')"
 
 check "flash attention is on for rocm" \
     "1" "$(probe 'echo "$LLAMACPP_GPU_ARGS"' | grep -c -- '-fa on')"

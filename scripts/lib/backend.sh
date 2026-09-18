@@ -117,6 +117,28 @@ resolve_llamacpp_bin() {
     exit 1
 }
 
+# Widest KV cache type that fits at a given context length.
+#
+# This runs opposite to the byte counts. Measured at 32,534 tokens of context,
+# same server and prompt: f16 41.4 tok/s, q8_0 34.4, q4_0 25.1. The smaller
+# cache is the slower one, because the quantised attention path costs more per
+# byte than the bytes it saves. So take the widest type that fits and step down
+# only as far as the context forces.
+#
+# Boundaries are where each type was measured to stop fitting on the 15.92 GiB
+# card with 7.21 GB of weights resident: f16 and q8_0 both OOM at 262144, and
+# f16 OOMs above 131072.
+resolve_kv_type() {
+    local ctx="$1"
+    if [ "$ctx" -le 65536 ]; then
+        echo f16
+    elif [ "$ctx" -le 131072 ]; then
+        echo q8_0
+    else
+        echo q4_0
+    fi
+}
+
 BACKEND="$(detect_backend)"
 export BACKEND
 
@@ -143,11 +165,11 @@ case "$BACKEND" in
         # -np is NOT set here; run_llamacpp.sh owns it, and duplicating it
         # makes llama-server warn about a repeated argument.
         LLAMACPP_GPU_ARGS="${LLAMACPP_GPU_ARGS:--fa on}"
-        # 64 KiB/token at f16 (16 full-attention layers of 64) means the full
-        # 262144-token window needs 16 GiB of KV on its own -- more than the
-        # card's 16 GB. q4_0 brings that to ~4 GiB, which is what makes the
-        # full window reachable at all.
-        KV_TYPE="${KV_TYPE:-q4_0}"
+        # "auto" resolves against CTX_SIZE in run_llamacpp.sh. 64 KiB/token at
+        # f16 means the full 262144 window needs 16 GiB of KV on its own --
+        # more than the card has -- so the widest type that fits depends
+        # entirely on how much context was asked for.
+        KV_TYPE="${KV_TYPE:-auto}"
         export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}"
         export ROCR_VISIBLE_DEVICES="${ROCR_VISIBLE_DEVICES:-0}"
         ;;
