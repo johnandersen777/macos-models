@@ -223,6 +223,36 @@ check "BENCH_BIN still overrides the resolved default" \
     "$(BENCH_BIN=/tmp/definitely-not-a-real-binary python3 -c '
 import sys; sys.path.insert(0, "bench"); import configs; print(configs.BINARY)')"
 
+
+# bounded_run.sh exists because a run was reported "settled" from a grep of a
+# log that turned out to be from an earlier attempt, while the process was
+# still alive holding VRAM. The distinction it must make is the one that was
+# missed: a crash and a hang look the same if you only read output.
+./scripts/bounded_run.sh 5 "$REPO_DIR/.pytest-bounded" /bin/true >/dev/null 2>&1
+check "bounded_run reports success as RC=0" \
+    "RC=0 ELAPSED=0" "$(cat "$REPO_DIR/.pytest-bounded/rc.txt")"
+
+./scripts/bounded_run.sh 5 "$REPO_DIR/.pytest-bounded" /bin/false >/dev/null 2>&1
+check "bounded_run reports a failure as failed, not as a hang" \
+    "failed" "$(./scripts/bounded_run.sh 5 "$REPO_DIR/.pytest-bounded" /bin/false 2>/dev/null | grep -o 'OUTCOME=[a-z]*' | cut -d= -f2)"
+
+check "bounded_run reports a hang as a timeout with rc 137" \
+    "OUTCOME=timeout RC=137" \
+    "$(./scripts/bounded_run.sh 3 "$REPO_DIR/.pytest-bounded" /bin/sleep 60 2>/dev/null | cut -d' ' -f1,2)"
+
+# A stale rc.txt is the exact thing that caused the wrong report, so the script
+# must refuse to let one survive into the next attempt.
+./scripts/bounded_run.sh 5 "$REPO_DIR/.pytest-bounded" /bin/true >/dev/null 2>&1
+./scripts/bounded_run.sh 5 "$REPO_DIR/.pytest-bounded" /bin/sleep 60 >/dev/null 2>&1
+# Assert the RC prefix, not ELAPSED: wall-clock varies with load and the
+# property under test is that the file was REWRITTEN, not how long it took.
+check "a second run overwrites the first run's rc.txt" \
+    "RC=137" "$(cut -d' ' -f1 "$REPO_DIR/.pytest-bounded/rc.txt")"
+check "the first run's rc.txt did not survive into the second" \
+    "0" "$(grep -c 'RC=0' "$REPO_DIR/.pytest-bounded/rc.txt")"
+
+rm -rf "$REPO_DIR/.pytest-bounded"
+
 echo
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

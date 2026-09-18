@@ -126,6 +126,39 @@ is the likeliest way to burn a day:
 - **Every other flag in `bench/configs.py`** (`-b`, `-ub`, `-t`, `--no-mmap`) —
   under 2% spread, inside noise (`bench/RESULTS.md:139`).
 
+## Do not use `rocprofv3 --pmc` on this box
+
+It is broken here, and it fails in two different ways, so it is not a matter of
+picking the right counter:
+
+| invocation | outcome |
+|---|---|
+| `rocprofv3 --kernel-trace` | **works** — every profile in `bench/results/` came from this |
+| `--pmc GL2C_*` | SIGABRT (`std::nested_exception`, signal 6) |
+| `--pmc SQ_WAVES_sum` | **hangs**, emits nothing, must be killed |
+
+`SQ_WAVES_sum` is supported on essentially every AMD part, so the failure is in
+the PMC path (ROCm 7.2.1 / gfx1201), not in the counters. The `GL2C_*` family
+is real and would be the right way to measure L2/DRAM traffic — it just cannot
+be collected. Both modes also leave an **orphaned `llama-bench` holding VRAM**
+after the parent dies; check `pgrep -af llama-bench` after any attempt.
+
+Consequence: the DRAM-vs-latency question behind the remaining depth cost
+(`post-tile-decode-at-full-262k-window`) cannot be answered with hardware
+counters here. Answer it by experiment instead.
+
+## Run anything long through `scripts/bounded_run.sh`
+
+    ./scripts/bounded_run.sh <seconds> <outdir> <command...>
+    # prints: OUTCOME=ok|failed|timeout RC=<n> ELAPSED=<n>s OUT=<dir>
+
+Its point is that it writes `rc.txt` **from the run's own exit**, so a crash, a
+hang and a success are three distinguishable outcomes. Reading a log to decide
+whether something worked does not distinguish them, and when a previous attempt
+left its log in the same directory it cannot even tell you whose output you are
+reading. That happened here: a run was reported "settled" from a stale log while
+the process was still alive holding 7 GB of VRAM.
+
 ## Measurement protocol
 
 - **Never one rep.** CV is ~0.9%, so the MDE is 3.6% at n=1 and 2.5% at n=2
