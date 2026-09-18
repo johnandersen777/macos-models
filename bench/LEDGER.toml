@@ -300,8 +300,8 @@ id = "gqa-amplification-not-the-cause"
 status = "rejected"
 verdict = "rejected"
 claim_kind = "effect"
-observation = "the GQA amplification does not explain the context slope: at 32,534 tokens f16 KV moves ~3.5x the bytes of q4_0 through the same kernel and is +64.8% faster (41.41 vs 25.13 tok/s), which is the opposite of what a traffic-amplification theory predicts"
-mechanism = "the 6x is real in the code (launch_fattn<D,1,1> hardcodes ncols2 = 1 at fattn-vec.cuh:543 and the kernel indexes K/V per Q head at fattn-vec.cuh:110, so six sibling blocks stream the same KV rows), but it applies identically to f16 and q4_0 because it is a property of the kernel shape, not of the cache format. It therefore cannot distinguish them. Whatever the limiter is scales with quantisation of the cache, not with bytes moved."
+observation = "the GQA amplification alone does not explain the context slope: f16 KV moves ~3.5x the bytes of q4_0 and is +64.8% faster (41.41 vs 25.13 tok/s), which is the opposite of what a pure traffic-amplification theory predicts"
+mechanism = "SUPERSEDED IN PART. The original reasoning was that the 6x is a property of the kernel shape and therefore applies identically to both arms, so it cannot distinguish them. That premise is false: the two arms do NOT run the same kernel. Quantised K/V returns VEC unconditionally at batch 1, but non-quantised K/V returns VEC only when !gqa_opt_applies, and gqa_opt_applies is true here (ratio 6, non-null mask, max_bias == 0, K->ne[1] % 256 == 0) -- so f16 falls through to TILE (fattn.cu:520-533), which HAS GQA grouping at ncols2 = 16, while VEC hardcodes ncols2 = 1 (fattn-vec.cuh:543). So part of the 65% is kernel selection, and the GQA grouping fix is live again rather than refuted. See the open record which-fa-kernel-each-kv-type-runs, which raised exactly this and which this record wrongly treated as settled. What survives: the naive 'traffic amplification explains the slope' story is still wrong, because f16 moves MORE bytes and is faster."
 workload_class = "engine-decode"
 n_per_arm = 1
 effect_pct = 64.8

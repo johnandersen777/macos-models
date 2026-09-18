@@ -217,7 +217,10 @@ make the mask term head-independent at `:280-281`; dispatch when
 **Do not instead force `BEST_FATTN_KERNEL_TILE`.** `fattn.cu:551-555` sets
 `need_f16_K/V` for TILE and MMA, and `fattn-common.cuh:1022-1083` then
 materialises an f16 copy of the entire KV cache *on every op* — ~4.9 GB/step at
-32K against the current 3.6 GB.
+32K against the current 3.6 GB. (Scope: the copy is guarded by
+`K->type != GGML_TYPE_F16` (`fattn-common.cuh:68`, `:1022`), so TILE costs
+nothing extra when the cache is *already* f16 — which is what the selector
+picks for f16 KV anyway. The penalty is a quantised-KV-on-TILE cost.)
 
 ### Profiled: where decode time actually goes
 
@@ -434,6 +437,27 @@ Also: **the two KV arms of the central f16-vs-q4_0 A/B run different FA
 kernels** (`docs/decode-budget.md`), which makes item 2 below load-bearing
 rather than a footnote.
 
+**Calibration before you spend a day on a kernel.** 44.1 tok/s is at or above
+everything publicly demonstrated for a 27B-class 2-bit model on this card, and
+the same efficiency appears on other hardware:
+
+| system | this model | GB/s | % of nominal |
+|---|---:|---:|---:|
+| RTX 5090 (PrismML's own figure) | ~143 tok/s | ~844 | **47%** |
+| M5 Max (PrismML's own figure) | 46.8 tok/s | ~276 | **51%** |
+| RX 9070 XT, this repo | 44.1 tok/s | 318 | **50%** |
+
+The vendor's own headline numbers sit at the same fraction of nominal bandwidth
+on two completely different memory systems, so the ~50% is a property of *this
+model's* kernel shapes, not an AMD artefact. Two independent public estimates
+for the practical ceiling of a 2-bit 27B on this card land at ~40-53 tok/s
+(+11-20%); the only other public 2-bit 27B measurement on a 9070 XT is 15-24
+tok/s, i.e. worse than ours. The 76-81%-of-nominal figures quoted for RDNA4
+elsewhere are **4-bit** quants, which have roughly half the unpack instructions
+per byte. Extrapolating them down to 2.13 bpw is the step the intuition skips.
+Honest remaining kernel upside on the HIP path: **+15-20%, not 2x** -- which is
+one more reason item 1 and item 4 outrank everything below them.
+
 **1. Speculative decoding is the only lever that gives a multiple.** Every
 kernel item below is fighting for <=1.3x against a `bytes / bandwidth` bound.
 The only thing that changes the numerator is reading the 7.21 GB weights once
@@ -486,8 +510,8 @@ q4_0**; GEMV work is worth +11% there. It is also the only path where the 6x
 GQA amplification and the two-16-bit-load dequant both live (see "The change
 to try", and item 2 above for the grouping).
 
-**3. Check whether checkpoint reuse actually fires -- and this outranks the
-kernel items.** `--ctx-checkpoints` (default 32), `--cache-ram` (default
+**4. Check whether checkpoint reuse actually fires. This is the one item here
+whose payoff is not measured in percent of decode.** `--ctx-checkpoints` (default 32), `--cache-ram` (default
 8192) and `--cache-idle-slots` are already on by default here, so our
 `kv4-cache` config was nearly a no-op and **has never been run**: there is no
 `kv4-cache` server log and no `agent-*` artefact in `bench/results/`. The live
@@ -503,14 +527,14 @@ each for this model -- not KV. Note the existing `cacheRead: 2907` evidence
 (`bench/RESULTS.md:198`) is from a *15-token* prompt and proves nothing about a
 33K system prompt.
 
-**4. `expf` -> `exp2f` in the FA kernels -- TRIED, MEASURED NEUTRAL, DROPPED.**
-This was item 3. It was implemented (`640d2e9`) and reverted (`7436ef5`) with
+**5. `expf` -> `exp2f` in the FA kernels -- TRIED, MEASURED NEUTRAL, DROPPED.**
+It was implemented (`640d2e9`) and reverted (`7436ef5`) with
 an empty revert body, then measured properly in `LEDGER.toml:555`: prefill
 -0.3% / -0.0% / +0.3% at pp512/4096/8192 against an MDE of ~0.8%, decode flat.
 The upstream +4.9% on gfx1151 did not transfer to gfx1201 at head_dim 256. Do
 not re-open without a shape change (head_dim <= 128) or a compiler change.
 
-**5. The GEMV is latency-bound, not bandwidth-bound, and the ceiling is small.**
+**6. The GEMV is latency-bound, not bandwidth-bound, and the ceiling is small.**
 Counted from source: ~2.3 ALU ops/weight is ~16% lane utilisation, and the
 kernel is at ~76% of the achievable memory rate, so neither ALU nor bytes is
 the limit -- outstanding loads are. The one measured attempt in this direction
@@ -522,7 +546,44 @@ Expected **<=8% end-to-end**; low ceiling, known-tricky. Falsifier:
 window (check the counter names exist on gfx1201 with `rocprofv3 --list-avail`
 first). Void if `mul_mat_vec_q<PQ2_0>` already sustains >=540 GB/s.
 
-**6. `PTQ1_0` loses to two ROCm `#if` guards, not to 1-bit packing -- and
+**7. The PQ2_0 PREFILL tile loader still uses software byte-permutes -- the
+biggest cheap win on this page.** `ggml_cuda_mmq_load_tiles_pq2_0` starts at
+`mmq-load-tiles.cuh:180` and runs **four `__byte_perm` calls per 16-bit word**
+(`:223-226`) to expand the 2-bit symbol LUT. The file contains 22 `__byte_perm`
+and **zero** `amdgcn_perm`, while the *decode* path was already converted
+(`vecdotq.cuh:696-704`, `:975-977`). HIP implements `__byte_perm` as a
+~10-instruction software routine -- the fork says so itself at
+`vecdotq.cuh:684`. Upstream PR #26753 made exactly this substitution on gfx1201
+and measured **PP128 +46.8%, PP256 +46.7%, PP512 +40.4%, TG128 flat**; our pin
+`b10685` predates it. Prefill only, so it does nothing for decode -- but it is
+~30 minutes of work, produces numerically identical bytes, and prefill is what
+an agent turn actually waits on if item 4 turns out badly. Falsifier:
+`./bench/compare_bins.sh <control> <patched>` -- PP must move, TG must not.
+Overturned if PP512 moves <10% (that would mean the real build already
+strength-reduces `__byte_perm`).
+
+**8. The decode GEMV keeps ONE weight load in flight per SIMD and is not
+software-pipelined.** Read out of the shipped `mmvq.cu.o` gfx1201 code object
+(no GPU required): one `global_load_b64` per thread per K-iteration plus a
+redundant `global_load_u16` for the block scale, 31 VGPRs, one wave per CTA,
+and the `s_wait_loadcnt` chain drains **inside** the iteration -- no
+cross-iteration pipelining, so the per-wave bytes-in-flight budget is 256 B of
+weights. ~98 instructions per iteration, of which ~56 are the 2-bit unpack and
+only 8 are `v_dot4`. Two cheap levers follow, both with the machinery already
+present: `#pragma unroll 2` on the K loop (`mmvq.cu:712` -- one line, no
+geometry change), and `rows_per_cuda_block > 1` at `ncols_dst == 1`
+(`calc_rows_per_block`, `mmvq.cu:537-555`, currently 1 on RDNA4) so each thread
+issues R independent weight loads and the shared activation `y` is reused
+across R rows (`:664`, `:701`, `:808`, `:837` already implement it -- ~10
+lines). Corroborating signal: PrismML publish **44.4 tok/s on an RTX 5060 Ti
+(448 GB/s nominal)** -- the same token rate as this 640 GB/s card, which is what
+an issue/latency-bound kernel looks like rather than a bandwidth-bound one.
+Falsifier: `rocprof-compute profile -n gemv --roof-only` over a pure-decode
+window. If achieved DRAM read is already ~590 GB/s the kernel is not
+bandwidth-limited and these are the right levers; if `SQ_INSTS_VALU` per step
+does not fall after the unroll, the loop was not latency-exposed.
+
+**9. `PTQ1_0` loses to two ROCm `#if` guards, not to 1-bit packing -- and
 fixing them is worth ~+14%.** The vectorised ternary kernel
 `vec_dot_ptq1_0_q8_1_multi` is compiled out on HIP (`vecdotq.cuh:807`), so
 ROCm runs a **scalar** fallback (`:899-940`, ~1 MAC/instruction) at ~3.5x the
@@ -536,7 +597,7 @@ exists one function away (`q1_0_unpack4_hip`, `q2_0_symbols4_hip` using
 `bench/compare_bins.sh`. Overturned if `PTQ1_0` does not rise materially above
 32.4 tok/s.
 
-**7. `--kv-mean-center`, for quality at 262K, free at decode time.** The tool
+**10. `--kv-mean-center`, for quality at 262K, free at decode time.** The tool
 ships in the release (`llama-prism-b10685-7dffb15/llama-kv-mean-center`).
 q4_0 K is symmetric and zero-point-free, so a per-channel mean wastes range;
 subtracting it is exactly correctness-preserving in infinite precision because
@@ -544,7 +605,7 @@ the `q·k̄` term is constant across a row and softmax is invariant. Requires
 `-ctk q4_0`, which is what 262K forces anyway. PrismML publish no measured
 gain for a trained model, so treat the magnitude as unknown.
 
-**8. Asymmetric K/V — REJECTED, MEASURED, and the "refused, not slow" framing
+**11. Asymmetric K/V — REJECTED, MEASURED, and the "refused, not slow" framing
 is wrong.** `fattn.cu:442-446` does return `BEST_FATTN_KERNEL_NONE` when
 `K->type != V->type` unless `-DGGML_CUDA_FA_ALL_QUANTS=ON` is set, and the
 shipped binary compiles only four matched pairs (f16/f16, q4_0/q4_0, q8_0/q8_0,
@@ -553,8 +614,8 @@ is **unusably slow** (`a15a239`, `bench/RESULTS.md:133`). Both facts are true;
 the guard explains why it looks unavailable by default, and the measurement
 explains why enabling it does not help.
 
-**9. Re-run the Vulkan head-to-head — DONE, IT CRASHES.** This was item 7 and
-is no longer open: the same-commit `-bin-ubuntu-vulkan-x64` release segfaults
+**12. Re-run the Vulkan head-to-head — DONE, IT CRASHES.** This was the old
+item 7 and is no longer open: the same-commit `-bin-ubuntu-vulkan-x64` release segfaults
 during model load (`llama-server` exit -11, log ends at `load_model`) against
 ROCm's 46.46 tok/s on the same config (`LEDGER.toml:532`, runs 144610/144632).
 The ternary symbols are present in `libggml-vulkan.so`, so it is not simply
@@ -565,7 +626,7 @@ well-tuned Vulkan GEMV at ~520 GB/s against ROCm's ~384 GB/s
 (`runaihome.com/blog/rdna4-vulkan-vs-rocm-local-llm-benchmark-2026/`) -- and
 our `PQ2_0` GEMV already exceeds the ROCm figure at ~450 GB/s.
 
-**10. The gfx1201 prefill regression.** Upstream issue #26220: after the
+**13. The gfx1201 prefill regression.** Upstream issue #26220: after the
 rocWMMA FA removal the native MMA kernel is up to 2x slower for prompt
 processing at depth on gfx1201 (pp4096@d126976 measured -49.2%). Our binary
 has no rocWMMA symbols and does have `flash_attn_ext_mma_f16_case`, so we are
@@ -573,9 +634,9 @@ on the native path. This is the most plausible explanation for our own prefill
 falling 1090 -> ~450 tok/s with depth, and the largest genuine kernel-level
 upside -- but also the most expensive to pursue. It is worth more than any
 GEMV work if prefill (not decode) is what an agent turn spends its time on,
-which item 3 above decides.
+which item 4 above decides.
 
-**11. The platform layer: one live lead, and it is verification, not a knob.**
+**14. The platform layer: one live lead, and it is verification, not a knob.**
 HIP graphs are **not** gated off -- `GGML_HIP_GRAPHS` defaults **ON**
 (`ggml/CMakeLists.txt:218`), is compiled in (`ggml-hip/CMakeLists.txt:109-110`)
 and the shipped `libggml-hip.so` links `hipGraphLaunch`/`hipGraphInstantiate`
@@ -606,7 +667,7 @@ actual DRAM traffic per token (`watch -n0.5 rocm-smi --showmemuse` under load).
 If it shows ~590 GB/s the model is moving ~13 GB/token and the "we are at 50%
 of peak" framing was itself the error.
 
-**12. `-ub` neutrality is scoped to LARGE ub, and small ub is both untested
+**15. `-ub` neutrality is scoped to LARGE ub, and small ub is both untested
 and already anomalous.** `engine-flag-defaults-neutral` (`LEDGER.toml:89`) is
 honest about its scope but the scope is easy to miss: the sweep covered
 `-ub 1024`, `-b 2048 -ub 512` and the default, and **never tested `-ub 128` or
@@ -620,7 +681,7 @@ Vulkan/RADV, not ROCm, so it may not transfer. Cheap to settle and it changes
 which config the 262K recommendation should use. Falsifier:
 `python3 bench/bench.py --configs kv16,kv16-small --ctx 32768 --prompts 32534 --reps 3`.
 
-**13. Rejected, with reasons.** LUT/table dequant (T-MAC, LUT-GEMM) is measured
+**16. Rejected, with reasons.** LUT/table dequant (T-MAC, LUT-GEMM) is measured
 *slower* on GPU -- 2.34x/1.87x/1.75x longer than dequant kernels for
 W4/W2/W1 on A100. The recorded reason ("a register-file byte shuffle no GPU
 has") is imprecise: RDNA4 **does** have a byte-granular permute (`v_perm_b32` /
@@ -640,7 +701,7 @@ int8/dp4a fallback. Bit-plane popcount is not proposed by either BitNet paper.
 pursuing *for speed*: `PTQ1_0` is only 17.5% narrower, ~30% of the step is
 format-independent, and unpack cost per *byte* rises as format width falls.
 
-**14. The honest framing.** Retrieval beats stuffing: Aider's PageRank repo-map
+**17. The honest framing.** Retrieval beats stuffing: Aider's PageRank repo-map
 reached 26.3% SWE-bench Lite with a ~1K-token map, and long-context quality
 degrades well before retrieval fails (RULER, NoLiMa, Chroma context-rot). The
 262K window is a capability to keep in reserve rather than the default for

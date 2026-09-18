@@ -34,7 +34,7 @@ the selector returns VEC unconditionally at `Q->ne[1] <= 2`
 (`fattn.cu:527-531`), so any `flash_attn_tile<...,Q4_0>` dispatch has
 `Q->ne[1] > 2` and therefore came from a multi-token batch.
 
-**Consequence.** `docs/kernels.md:240-243` reads "attention ~44% of decode at
+**Consequence.** `docs/kernels.md:250-253` reads "attention ~44% of decode at
 32K (tile + vec together)". The tile half of that sum is prefill, and the
 denominator is inflated by the same prefill. The number is close to right by
 coincidence; the derivation is not.
@@ -97,15 +97,23 @@ GEMV, which is nearly done and is worth +11% at full window. The attention read
 path is worth +65% at full window and is where the 6x amplification and the
 two-16-bit-load dequant both live (`docs/kernels.md:102-116`, `:174-206`).
 
-## The shipped configuration inverts this
+## Which bottleneck matters depends entirely on the KV type
 
-The KV policy is "widest type that fits" (`scripts/lib/backend.sh`): f16 at
-<= 65536, q8_0 <= 131072, q4_0 above. At <= 64K — where an agent turn actually
-lives — f16 is in use and the GEMV is **67% of the step** (16.12 of 24.15 ms).
-There, GEMV work is the right target and the ceiling is +11-21%.
+The `auto` KV rule is "widest type that fits" (`scripts/lib/backend.sh`): f16 at
+<= 65536, q8_0 <= 131072, q4_0 above. The goal is now the **full 262144 window**
+(`9080723`), so the shipped configuration is the q4_0 one, and these are the two
+regimes:
 
-So the two configurations have opposite bottlenecks, and the repo's kernel work
-has been aimed at the one that matters least in the configuration that ships.
+| config | step | GEMV | attention | other | dominant target |
+|---|---:|---:|---:|---:|---|
+| f16 KV (<= 64K) | 24.15 ms | 16.12 (67%) | ~4 | ~4 | the GEMV |
+| q4_0 KV (262K) | 39.79 ms at 32K | 16.12 (41%) | ~18 (43%) | ~5 | **attention** |
+
+The repo's kernel work has been aimed at the GEMV, which is the wrong side of
+that split for the configuration that actually ships. At 32,534 tokens the q4_0
+attention path is worth +65% and the GEMV +11%; the 262144 window has not been
+measured (AGENTS.md says so) but the attention term grows with depth while the
+GEMV does not, so the gap only widens.
 
 ## Unresolved: the f16 side does not decompose
 
