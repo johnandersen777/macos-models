@@ -15,9 +15,10 @@ schema_version = 1
 
 # llama.cpp OpenAI-compatible endpoint (started by scripts/run_llamacpp.sh).
 # Local server needs no credential, so api_key_env is omitted.
+# Port 12434, not 8080: 8080 is held by llama-embed.service on this box.
 [llm_clients.llamacpp]
 format = "openai_chat"
-base_url = "http://127.0.0.1:8080/v1"
+base_url = "http://127.0.0.1:12434/v1"
 
 [targets.bonsai]
 id = "ternary-bonsai-2-27b"

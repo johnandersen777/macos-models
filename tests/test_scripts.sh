@@ -46,11 +46,24 @@ check "rocm quantises the KV cache (f16 KV cannot hold 262K)" \
 check "flash attention is on for rocm" \
     "1" "$(probe 'echo "$LLAMACPP_GPU_ARGS"' | grep -c -- '-fa on')"
 
-check "one server slot, so -c is the whole window" \
-    "1" "$(probe 'echo "$LLAMACPP_GPU_ARGS"' | grep -c -- '-np 1')"
+# Exactly one -np, and it belongs to the launcher: duplicating it across
+# backend.sh and run_llamacpp.sh makes llama-server warn about a repeat.
+check "exactly one server slot is requested" \
+    "1" "$(grep -c -- '-np 1' "$REPO_DIR/scripts/run_llamacpp.sh")"
+
+check "backend.sh does not also set -np" \
+    "0" "$(probe 'echo "$LLAMACPP_GPU_ARGS"' | grep -c -- '-np')"
 
 check "all layers are offloaded by default" \
     "999" "$(probe 'echo "$GPU_OFFLOAD"')"
+
+# 8080 is occupied by llama-embed.service on this box, and adopting whatever
+# answers /health there would route the agent at the wrong model.
+check "does not default to the occupied port 8080" \
+    "12434" "$( ( REPO_DIR="$REPO_DIR"; . "$REPO_DIR/scripts/lib/common.sh"; echo "$LLAMACPP_PORT" ) 2>/dev/null )"
+
+check "run_llamacpp.sh agrees on the port" \
+    "12434" "$(grep -oE 'LLAMACPP_PORT:-[0-9]+' "$REPO_DIR/scripts/run_llamacpp.sh" | head -1 | sed 's/.*:-//')"
 
 check "BACKEND=metal is honoured" \
     "metal" "$(probe 'BACKEND=metal; echo "$BACKEND"' | tail -1)"

@@ -11,7 +11,8 @@
 # Env overrides:
 #   MODEL             path to a .gguf (default: the PQ2_0 pack in ./models)
 #   LLAMACPP_BIN      path to the fork's llama-server
-#   LLAMACPP_PORT     port to listen on (default: 8080)
+#   LLAMACPP_PORT     port to listen on (default: 12434; 8080 is taken by the
+#                     systemd embedding server on this box)
 #   CTX_SIZE          context window in tokens (default: 262144). The model
 #                     supports the full 262K; KV_TYPE is what decides whether
 #                     that actually fits in VRAM.
@@ -46,7 +47,7 @@ if [ -z "${MODEL:-}" ]; then
     [ -z "$MODEL" ] && MODEL="$(ls "$REPO_DIR"/models/*Bonsai*.gguf 2>/dev/null | head -1)"
     [ -z "$MODEL" ] && MODEL="$(ls "$REPO_DIR"/models/*.gguf 2>/dev/null | head -1)"
 fi
-PORT="${LLAMACPP_PORT:-8080}"
+PORT="${LLAMACPP_PORT:-12434}"
 CTX_SIZE="${CTX_SIZE:-262144}"
 GPU_OFFLOAD="${GPU_OFFLOAD:-999}"
 KV_TYPE="${KV_TYPE:-q4_0}"

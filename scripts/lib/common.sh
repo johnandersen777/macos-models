@@ -25,7 +25,11 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=lib/backend.sh
 . "$REPO_DIR/scripts/lib/backend.sh"
 
-LLAMACPP_PORT="${LLAMACPP_PORT:-8080}"
+# 12434, not llama.cpp's conventional 8080: on this box 8080 is already held
+# by the systemd embedding server (llama-embed.service), and "something
+# answers /health on 8080" is exactly how a launcher ends up pointing an agent
+# at an unrelated model.
+LLAMACPP_PORT="${LLAMACPP_PORT:-12434}"
 SWITCHYARD_PORT="${SWITCHYARD_PORT:-4000}"
 ROUTE="${ROUTE:-ternary-bonsai-2-27b}"
 STATE_DIR="${STATE_DIR:-$REPO_DIR/.state}"
@@ -42,17 +46,34 @@ health() {
     timeout 2 bash -c "exec 3<>/dev/tcp/$1/$2 && printf 'GET /health HTTP/1.0\r\n\r\n' >&3 && head -c 40 <&3" 2>/dev/null | grep -q '200 OK'
 }
 
-# Prints the running server's context window (n_ctx) from /props, else "".
-server_ctx() {
+# Ask the server on LLAMACPP_PORT about itself: prints "<n_ctx> <model_path>".
+# Empty when nothing answers. Used both to size-check a running server and to
+# confirm it is actually the model we think it is.
+server_props() {
     python3 - "$LLAMACPP_PORT" <<'PY'
 import json, sys, urllib.request
 try:
     d = json.load(urllib.request.urlopen("http://127.0.0.1:%s/props" % sys.argv[1], timeout=2))
     g = d.get("default_generation_settings", {})
-    print(g.get("n_ctx", "") or d.get("n_ctx", ""))
+    ctx = g.get("n_ctx", "") or d.get("n_ctx", "")
+    print(ctx, d.get("model_path", ""))
 except Exception:
     pass
 PY
+}
+
+server_ctx() {
+    server_props | awk '{print $1}'
+}
+
+# True when the server on our port is serving a Ternary-Bonsai GGUF.
+server_is_bonsai() {
+    local props
+    props="$(server_props)"
+    case "$props" in
+        *Bonsai*|*bonsai*) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 # Start the model server and wait for /health.
@@ -77,16 +98,25 @@ start_llamacpp() {
 
 ensure_llamacpp() {
     if health 127.0.0.1 "$LLAMACPP_PORT"; then
-        # Reuse the running server only if its context window matches what the
-        # launcher needs; a smaller window would silently truncate long agent
-        # sessions. We cannot prove a native server is "ours", so a mismatch is
-        # a hard error rather than a restart.
+        # Something is listening. Before adopting it, make sure it is ours:
+        # an unrelated server on this port would answer /health perfectly
+        # happily, and the agent would then be routed to the wrong model.
+        if ! server_is_bonsai; then
+            echo "port $LLAMACPP_PORT is serving something that is not a Bonsai model:" >&2
+            server_props >&2
+            echo "free the port, or point this launcher elsewhere:" >&2
+            echo "  LLAMACPP_PORT=12500 $REPO_DIR/scripts/bonsai-pi ..." >&2
+            exit 1
+        fi
+
+        # Reuse it only if its context window matches what we need; a smaller
+        # window would silently truncate long agent sessions.
         local want have
         want="${CTX_SIZE:-262144}"
         have="$(server_ctx)"
         if [ -n "$have" ] && [ "$have" != "$want" ]; then
             echo "server on :$LLAMACPP_PORT has ctx $have, but this launcher wants $want" >&2
-            echo "restart it:  kill \$(pgrep -f llama-server) && CTX_SIZE=$want $REPO_DIR/scripts/run_llamacpp.sh" >&2
+            echo "restart it:  pkill -f llama-server && CTX_SIZE=$want $REPO_DIR/scripts/run_llamacpp.sh" >&2
             exit 1
         fi
         return

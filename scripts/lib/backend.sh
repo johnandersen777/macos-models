@@ -69,21 +69,38 @@ resolve_llamacpp_bin() {
         exit 1
     fi
 
-    # Release archives unpack into a version-suffixed directory, and people
-    # commonly drop that inside a per-backend subdir (rocm/, cuda/, ...), so
-    # the binary sits one or two levels down. Cover both, plus a source build.
+    # Archives unpack to a per-backend directory, and whether the binary sits
+    # inside a version-suffixed subdir depends on how it was extracted -- so
+    # both depths are tried. Crucially the search is *backend first*: release
+    # archives for different backends extract to different depths, and a plain
+    # depth-ordered search happily picks whichever happens to be shallower.
+    # That is not hypothetical: it selected the Vulkan build on a ROCm box.
     local prism_dir="${PRISM_LLAMACPP_DIR:-$HOME/prism-llama.cpp}"
-    local candidate
-    for candidate in \
-        "$REPO_DIR"/vendor/prism-llama.cpp/*/llama-server \
-        "$REPO_DIR"/vendor/prism-llama.cpp/*/*/llama-server \
-        "$REPO_DIR"/vendor/prism-llama.cpp/build/bin/llama-server \
-        "$prism_dir"/*/llama-server \
-        "$prism_dir"/*/*/llama-server \
-        "$prism_dir"/build/bin/llama-server
-    do
-        # An unmatched glob expands to itself, which is never executable.
-        [ -x "$candidate" ] && { echo "$candidate"; return; }
+    local preferred
+    case "$BACKEND" in
+        rocm)   preferred="rocm hip" ;;
+        vulkan) preferred="vulkan" ;;
+        metal)  preferred="metal mac macos" ;;
+        cpu)    preferred="cpu" ;;
+        *)      preferred="" ;;
+    esac
+
+    local candidate backend
+    local -a roots=("$REPO_DIR/vendor/prism-llama.cpp" "$prism_dir")
+    for backend in $preferred ""; do
+        for root in "${roots[@]}"; do
+            for candidate in \
+                $([ -n "$backend" ] && echo "$root/$backend/*/llama-server") \
+                $([ -n "$backend" ] && echo "$root/$backend/llama-server") \
+                $([ -n "$backend" ] && echo "$root/$backend/build/bin/llama-server") \
+                $([ -z "$backend" ] && echo "$root/*/llama-server") \
+                $([ -z "$backend" ] && echo "$root/*/*/llama-server") \
+                $([ -z "$backend" ] && echo "$root/build/bin/llama-server")
+            do
+                # An unmatched glob expands to itself, which is never executable.
+                [ -x "$candidate" ] && { echo "$candidate"; return; }
+            done
+        done
     done
 
     if command -v llama-server >/dev/null 2>&1; then
@@ -123,7 +140,9 @@ case "$BACKEND" in
         GPU_OFFLOAD="${GPU_OFFLOAD:-999}"
         # -fa on is mandatory: the ternary kernels are written against the
         # flash-attention path, and it is also what makes quantised KV legal.
-        LLAMACPP_GPU_ARGS="${LLAMACPP_GPU_ARGS:--fa on -np 1}"
+        # -np is NOT set here; run_llamacpp.sh owns it, and duplicating it
+        # makes llama-server warn about a repeated argument.
+        LLAMACPP_GPU_ARGS="${LLAMACPP_GPU_ARGS:--fa on}"
         # 64 KiB/token at f16 (16 full-attention layers of 64) means the full
         # 262144-token window needs 16 GiB of KV on its own -- more than the
         # card's 16 GB. q4_0 brings that to ~4 GiB, which is what makes the
