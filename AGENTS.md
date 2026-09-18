@@ -147,6 +147,33 @@ Consequence: the DRAM-vs-latency question behind the remaining depth cost
 (`post-tile-decode-at-full-262k-window`) cannot be answered with hardware
 counters here. Answer it by experiment instead.
 
+## dspark draft model: state, and the wrong first step
+
+There is a real drafter for this model — `prism-ml/Ternary-Bonsai-27B-gguf`
+(not the `-2-` repo) ships `Ternary-Bonsai-27B-dspark-Q4_1.gguf`, vocab 248320,
+block_size 4, 5 target layers, markov_rank 256. Two blockers stand between it
+and a tok/s number, and **neither is the one the research notes predicted.**
+
+1. **The published file cannot load, anywhere.** Its `token_embd.weight` is
+   labelled `Q2_0` (64-group) but laid out as `PQ2_0` (128-group), so every
+   offset after it is wrong. The **PrismML release binary fails identically** —
+   this is upstream, not here. `scripts/patch_dspark_gguf.py` retags the one
+   tensor after verifying all 79 offsets reconcile; it changes exactly one byte.
+   The retagged file loads (`has_markov=1`).
+2. **`llama-server` has no capture path.** `--spec-type draft-dspark` parses,
+   but nothing calls `llama_set_capture_layers()`, so the target's layer taps
+   are never captured and every request 500s with `no capture embeddings`. The
+   fork's own `tests/test-dspark-real-eval.cpp` says so: *"there is no
+   pre-existing CLI/server path"*. That file is the only working driver and is
+   the reference implementation for fixing this.
+
+**Do not start with the HIP port.** The notes say the Markov head is
+CUDA/Metal-only and needs porting. That is true of the kernel and irrelevant to
+whether dspark runs: the Markov resample is an optional *acceleration* of a step
+that already has host fallbacks (`speculative.cpp:758`, plus a BLAS path). The
+port is done and builds — and it changed nothing about the 500. Ledger:
+`dspark-drafter-ships-mislabelled-and-has-no-server-path`.
+
 ## Run anything long through `scripts/bounded_run.sh`
 
     ./scripts/bounded_run.sh <seconds> <outdir> <command...>
