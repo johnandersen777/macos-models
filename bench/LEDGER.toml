@@ -644,3 +644,27 @@ raw_run_ids = ["agent-20260918-152824"]
 doc_evidence = "bench/RESULTS.md:193 (the table) and bench/results/agent-kv4-cache-ctx262144.log:24 — the first of three LCP-similarity lines (24/31/38, f_sim_best 0.809/0.833/0.856), and zero occurrences of both 'restored context checkpoint' and 'forcing full prompt re-processing' anywhere in that 45-line log"
 build = "llama-prism-b10685-7dffb15 (PrismML ROCm release); kv4-cache = -ctk/-ctv q4_0 --cache-ram 8192 --ctx-checkpoints 32 --cache-idle-slots"
 date = "2026-09-18"
+
+[[finding]]
+id = "quant-kv-tile-routing-wins"
+status = "settled"
+verdict = "adopted"
+claim_kind = "effect"
+observation = "routing quantised K/V at batch <= 2 to the TILE flash-attention kernel instead of VEC is worth +17.99% token generation at ctx 32768 / depth 8192: TG 45.18 tok/s against 38.29 (reps 2 each, within-arm spread 0.09 and 0.04 tok/s). Prompt processing is unchanged, 865.6 against 865.4 tok/s (0.02%), which is the expected shape for a decode-only kernel swap -- prefill already used TILE at batch > 2. Kernel identity confirmed by profile on the same binary with the same 2064 decode-attention calls: VEC arm runs flash_attn_ext_vec<256,1,Q4_0,Q4_0> (1158.7 ms), TILE arm runs flash_attn_tile<256,256,1,2> (187.1 ms) -- 6.2x on attention."
+mechanism = "the selector at fattn.cu:528-530 sends quantised K/V to VEC unconditionally at Q->ne[1] <= 2. VEC hardcodes ncols2 = 1 (fattn-vec.cuh:543) and so has no GQA-grouping mode: with GQA 24:4 it walks the same K/V rows six times, once per query head, using per-lane 16-bit loads (ggml_cuda_memcpy_1<sizeof(int), 2>, fattn-common.cuh:166). TILE groups query heads (ncols2 = 2 here) and stages Q in shared memory (fattn-tile.cuh:885,890), so it needs 1.5 KiB of SRAM where a grouped VEC would need 768 registers. The stated reason for not using TILE -- the f16 K/V staging copy -- is real but was only ever argued in BYTES (~4.9 GB/step at 32K); measured, TILE's per-call cost here (0.0906 ms at depth 8192) matches f16's TILE at 32K scaled by depth (0.334 ms x 8192/32768 = 0.0836), so the staging does not change TILE's cost by KV type and the byte argument never had a time behind it."
+workload_class = "engine-decode"
+n_per_arm = 2
+effect_pct = 17.99
+ci95 = [17.0, 19.0]
+interval_basis = "Two reps per arm with the harness's own CV, 0.175% (VEC) and 0.073% (TILE), i.e. MDE 0.489% and 0.206% -- so the effect is ~37x the noise floor and the interval is set by the spread between the arms' medians, not by measurement noise. It does NOT cover the untested part: this ran at depth 8192, and attention scales with depth (59.2% of a q4_0 step at 32K against ~24% here), so the effect at 32K and 262K is expected to be LARGER and is not bounded by this interval. Treat +18% as a floor at shallow depth."
+mde_pct = 0.489
+why_tempting = "This repo had a written instruction not to force BEST_FATTN_KERNEL_TILE, and it was well-reasoned: TILE materialises an f16 copy of K and V on every op (fattn-common.cuh:1022-1083), ~4.9 GB/step at 32K against VEC's 3.6. The trap is that the comparison was made in bytes, at a point when nobody had measured the TIME of either side, and the two kernels were assumed to be roughly comparable per byte. They are not: VEC is 6x slower on the same cache at the same depth. A cost argument in the wrong unit is not a weak argument, it is an uncheckable one, and it sat in the roadmap as a 'do not' until the profile gave both sides a time."
+falsifier = "GGML_CUDA_FATTN_QUANT_TILE=1 python3 bench/bench.py --configs kv4 --ctx 32768 --prompts 8192 --reps 2 --n-predict 64"
+falsifier_rationale = "This is the arm that produced the win, run deliberately as a falsification attempt against the TILE alternative. The claim being tested is that the staging copy makes TILE expensive; if the staging were the dominant term, this arm would be SLOWER than the VEC arm and the output would show TG below 38.29 rather than above it. It does not, so the byte argument is refuted as a cost argument. Note this command is also the replication; the genuinely discriminating test for the mechanism is the profile pair (see raw_run_ids), since it names the kernel rather than inferring it from timing. A counter check with rocprofv3 --pmc TCC_EA0_RDREQ_sum would separate L2-served re-reads from DRAM-served ones and test the claim that the 6x is issue-bound rather than traffic-bound."
+falsifier_parser = "bench.py"
+replication_cmd = "python3 bench/bench.py --configs kv4 --ctx 32768 --prompts 8192 --reps 2 --n-predict 64"
+replication_parser = "bench.py"
+raw_run_ids = ["run-20260918-154356", "run-20260918-154420", "profile-20260918-154604", "profile-20260918-154647"]
+doc_evidence = "docs/decode-budget.md:45 (the experiment this opens), docs/kernels.md:521 (roadmap item 3, second route), bench/profile_kernels.sh:50"
+build = "local gfx1201-only ninja+ccache build of the fork (HEAD 928b1ab + the GGML_CUDA_FATTN_QUANT_TILE patch), NOT the PrismML release binary: the release has no patch, so resolve_llamacpp_bin must be overridden with LLAMACPP_BIN to reproduce. Single binary for both arms, so build configuration is not a confound. Patch: ggml/src/ggml-cuda/fattn.cu, quantised-KV branch of ggml_cuda_get_best_fattn_kernel."
+date = "2026-09-18"
