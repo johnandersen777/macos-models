@@ -37,9 +37,18 @@ ROUTES_YAML="$STATE_DIR/routes.yaml"
 SWITCHYARD_LOG="${SWITCHYARD_LOG:-/tmp/switchyard.log}"
 LLAMACPP_LOG="${LLAMACPP_LOG:-/tmp/llamacpp.log}"
 
-# Default to the full 262K window. KV_TYPE (from backend.sh) is what makes it
-# fit: q4_0 KV is ~4 GiB at 262K, where f16 would need 16 GiB.
+# Default to the full 262K window. The KV type is what makes it fit: q4_0 is
+# ~4 GiB at 262K, where f16 would need 16 GiB. Note the full window forces
+# q4_0 and its ~25 tok/s decode; a shorter CTX_SIZE buys a wider KV type and
+# much faster decode (f16 is 41.4 tok/s at the same depth).
 export CTX_SIZE="${CTX_SIZE:-262144}"
+
+# Resolve here as well as in run_llamacpp.sh so the launcher's log line reports
+# the type it will actually use rather than "auto".
+if [ "${KV_TYPE:-auto}" = "auto" ]; then
+    KV_TYPE="$(resolve_kv_type "$CTX_SIZE")"
+fi
+export KV_TYPE
 
 # Returns 0 when an HTTP server answers 200 on /health.
 health() {
