@@ -22,6 +22,121 @@ class BenchError(RuntimeError):
     """Raised when the server cannot be started or probed."""
 
 
+class MeasurementError(RuntimeError):
+    """Raised when a run produced no measurement worth recording.
+
+    This exists because the harness twice reported a successful measurement of
+    nothing: a thinking-only completion returned empty content, and a
+    zero-length decode was written out with `tg_tokens_per_second: 0` and
+    `ok: true`. A rate computed from zero tokens is not a slow result, it is an
+    absent one, and recording it silently is worse than failing.
+    """
+
+
+# Rough rates used ONLY to size timeouts and skip decisions. Deliberately
+# pessimistic: their job is to stop a run being killed mid-prefill, not to
+# predict anything.
+PREFILL_TOKENS_PER_SECOND = 350.0
+DECODE_TOKENS_PER_SECOND = 8.0
+
+# Safety factor on derived timeouts. The estimator and the HTTP timeout must not
+# be able to disagree -- that inconsistency is what killed seven 262K runs: a
+# 768s prefill against a 300s client timeout.
+TIMEOUT_SAFETY_FACTOR = 2.0
+
+
+def estimate_seconds(prompt_tokens: int, n_predict: int) -> float:
+    """Worst-case wall time for one measurement, in seconds."""
+    return (
+        prompt_tokens / PREFILL_TOKENS_PER_SECOND
+        + n_predict / DECODE_TOKENS_PER_SECOND
+        + 5.0
+    )
+
+
+def derive_timeout(prompt_chars: int, n_predict: int) -> float:
+    """HTTP timeout that cannot be shorter than the work it wraps.
+
+    Deriving this rather than choosing it per call site is the whole point: a
+    hand-picked default cannot know that a 262144-token prefill needs ~13
+    minutes, and the two defaults drifting apart is a silent, total loss of the
+    run.
+    """
+    # ~3 chars/token is a deliberate over-estimate, so the derived timeout is
+    # generous rather than clever.
+    approx_tokens = max(1, prompt_chars // 3)
+    return estimate_seconds(approx_tokens, n_predict) * TIMEOUT_SAFETY_FACTOR
+
+
+def check_measurement(
+    timings: "Timings",
+    *,
+    content: str | None = None,
+    expect_content: bool = False,
+    drafts: int | None = None,
+    expect_spec: bool = False,
+) -> None:
+    """Reject a run that produced no measurement, loudly.
+
+    Raises MeasurementError naming every failed precondition, so a caller
+    cannot mistake "measured nothing" for "measured something slow".
+    """
+    problems: list[str] = []
+    if timings.predicted_n <= 0:
+        problems.append(f"decode produced {timings.predicted_n} tokens")
+    if expect_content and not (content or "").strip():
+        problems.append("content was empty (budget likely spent thinking)")
+    if expect_spec and not drafts:
+        problems.append("speculation was enabled but no drafts were issued")
+    if problems:
+        raise MeasurementError("; ".join(problems))
+
+
+# Run-to-run CV measured on this box from replicate pairs. Used only when a
+# run has too few reps to estimate its own spread.
+ASSUMED_CV_PCT = 0.9
+
+
+def summarize(values: list[float], assumed_cv_pct: float = ASSUMED_CV_PCT) -> dict[str, float]:
+    """n / median / sd / cv% / mde% for one arm's reps.
+
+    Per-rep values were previously discarded, keeping only the median, which
+    made the run-to-run spread unrecoverable after the fact. It is not small:
+    measured within-arm CV here is ~0.9%, so a single rep cannot resolve an
+    effect below ~3.6%.
+
+    With one rep the standard deviation is *undefined*, not zero -- so the MDE
+    falls back to the assumed CV rather than reporting 0. Reporting 0 would be
+    the worst possible answer: it would let a single-rep run pass any
+    significance gate.
+    """
+    import statistics as _stats
+
+    n = len(values)
+    if n == 0:
+        return {"n": 0, "median": 0.0, "sd": 0.0, "cv_pct": 0.0, "mde_pct": 0.0}
+    median = _stats.median(values)
+    if n > 1:
+        sd = _stats.stdev(values)
+        cv = (sd / median * 100.0) if median else 0.0
+        cv_source = "measured"
+    else:
+        sd = 0.0
+        cv = assumed_cv_pct
+        cv_source = "assumed"
+    # MDE for a two-arm comparison at 80% power, alpha=0.05 two-sided:
+    # MDE/mu ~= 2.8 * CV * sqrt(2/n).
+    mde = 2.8 * cv * (2.0 / n) ** 0.5
+    return {
+        "n": float(n),
+        "median": round(median, 3),
+        "sd": round(sd, 4),
+        "cv_pct": round(cv, 3),
+        "cv_source": cv_source,
+        "mde_pct": round(mde, 3),
+    }
+
+
 def find_free_port(start: int = 18100, end: int = 18300) -> int:
     """Return the first port in range that nothing is listening on."""
     for port in range(start, end):
@@ -111,14 +226,44 @@ class Client:
     def detokenize(self, tokens: list[int]) -> str:
         return self._request("/detokenize", {"tokens": tokens}, timeout=300)["content"]
 
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        max_tokens: int = 512,
+        extra: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Chat completion through the model's template.
+
+        This fork returns a `timings` block on /v1/chat/completions, so callers
+        can stay engine-side rather than timing the HTTP round trip. Exists so
+        harnesses do not open their own urlopen and bypass the derived timeout.
+        """
+        payload: dict[str, Any] = {
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+        }
+        if extra:
+            payload.update(extra)
+        if timeout is None:
+            chars = sum(len(str(m.get("content", ""))) for m in messages)
+            timeout = derive_timeout(chars, max_tokens)
+        return self._request("/v1/chat/completions", payload, timeout=timeout)
+
     def completion(
         self,
         prompt: str,
         n_predict: int = 128,
         cache_prompt: bool = False,
         extra: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> tuple[dict[str, Any], Timings]:
-        """Run a raw completion and return (body, timings)."""
+        """Run a raw completion and return (body, timings).
+
+        The timeout is derived from the prompt unless given, so a caller cannot
+        accidentally set one shorter than the prefill it wraps.
+        """
         payload: dict[str, Any] = {
             "prompt": prompt,
             "n_predict": n_predict,
@@ -129,8 +274,10 @@ class Client:
         }
         if extra:
             payload.update(extra)
+        if timeout is None:
+            timeout = derive_timeout(len(prompt), n_predict)
         started = time.perf_counter()
-        body = self._request("/completion", payload)
+        body = self._request("/completion", payload, timeout=timeout)
         wall_ms = (time.perf_counter() - started) * 1000.0
         return body, Timings.from_response(body, wall_ms)
 
@@ -161,7 +308,7 @@ class Client:
         started = time.perf_counter()
         first_token_ms: float | None = None
         final: dict[str, Any] = {}
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        with urllib.request.urlopen(req, timeout=derive_timeout(len(prompt), n_predict)) as resp:
             for raw in resp:
                 line = raw.decode("utf-8", errors="replace").strip()
                 if not line.startswith("data:"):
@@ -182,24 +329,6 @@ class Client:
             first_token_ms if first_token_ms is not None else wall_ms,
             Timings.from_response(final, wall_ms),
         )
-
-    def chat(
-        self,
-        messages: list[dict[str, Any]],
-        n_predict: int = 128,
-        extra: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Run a chat completion; returns the raw response body."""
-        payload: dict[str, Any] = {
-            "messages": messages,
-            "max_tokens": n_predict,
-            "temperature": 0.0,
-            "stream": False,
-        }
-        if extra:
-            payload.update(extra)
-        return self._request("/v1/chat/completions", payload)
-
 
 class Server:
     """One llama-server process, started with an explicit flag list."""

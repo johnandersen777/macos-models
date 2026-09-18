@@ -34,7 +34,16 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import configs as cfg  # noqa: E402
-from llamacpp import BenchError, Client, Server, vram_used_mb  # noqa: E402
+from llamacpp import (  # noqa: E402
+    BenchError,
+    Client,
+    MeasurementError,
+    Server,
+    check_measurement,
+    estimate_seconds,
+    summarize,
+    vram_used_mb,
+)
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 
@@ -70,6 +79,13 @@ class Measurement:
     predicted_n: int = 0
     ok: bool = True
     error: str = ""
+    # Per-rep detail. Medians alone are unrecoverable, which is how a ~0.9%
+    # run-to-run spread went unnoticed while 3% effects were being claimed.
+    reps_detail: list[dict[str, Any]] = field(default_factory=list)
+    n_reps: int = 0
+    sd_tg: float = 0.0
+    cv_pct: float = 0.0
+    mde_pct: float = 0.0
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -124,21 +140,9 @@ def median_run(values: list[float]) -> float:
     return statistics.median(values) if values else 0.0
 
 
-# Rough prefill rate at depth, used only to decide whether a measurement is
-# worth starting. Deliberately pessimistic: it exists to stop the harness
-# wandering into a 15-minute run, not to predict anything.
-PREFILL_TOKENS_PER_SECOND = 350.0
-# Decode rate floor, likewise pessimistic.
-DECODE_TOKENS_PER_SECOND = 8.0
-
-
-def estimate_seconds(prompt_tokens: int, n_predict: int) -> float:
-    """Worst-case wall time for one measurement, in seconds."""
-    return (
-        prompt_tokens / PREFILL_TOKENS_PER_SECOND
-        + n_predict / DECODE_TOKENS_PER_SECOND
-        + 5.0
-    )
+# estimate_seconds now lives in llamacpp.py, next to the timeout derived from
+# it. A local copy is how the two drifted apart: the estimator blessed a 768s
+# prefill while the HTTP client killed it at 300s.
 
 
 def measure_point(
@@ -169,17 +173,36 @@ def measure_point(
     pps: list[float] = []
     walls: list[float] = []
     try:
-        for _ in range(reps):
+        for rep in range(reps):
             # cache_prompt=False forces a genuine prefill of the whole prompt
             # every rep; with caching on, rep 2+ would measure almost nothing.
             _body, timings = client.completion(
                 prompt, n_predict=n_predict, cache_prompt=False
             )
-            if timings.predicted_n == 0:
-                continue
+            # Reject a rep that measured nothing rather than quietly skipping
+            # it: silently dropping reps until the median looks stable is how
+            # zero-token runs came to be recorded as successful measurements.
+            try:
+                check_measurement(timings)
+            except MeasurementError as exc:
+                point.ok = False
+                point.error = f"rep {rep}: {exc}"
+                return point
             tgs.append(timings.predicted_per_second)
             pps.append(timings.prompt_per_second)
             walls.append(timings.wall_ms)
+            point.reps_detail.append(
+                {
+                    "rep": rep,
+                    "pp_tok_s": round(timings.prompt_per_second, 3),
+                    "tg_tok_s": round(timings.predicted_per_second, 3),
+                    "prompt_ms": round(timings.prompt_ms, 2),
+                    "decode_ms": round(timings.predicted_ms, 2),
+                    "wall_ms": round(timings.wall_ms, 2),
+                    "predicted_n": timings.predicted_n,
+                    "prompt_n": timings.prompt_n,
+                }
+            )
             point.predicted_n = timings.predicted_n
             point.pp_ms = timings.prompt_ms
             point.tg_ms = timings.predicted_ms
@@ -188,9 +211,14 @@ def measure_point(
         point.error = f"completion failed: {exc}"
         return point
 
+    stats = summarize(tgs)
     point.pp_tokens_per_second = round(median_run(pps), 2)
     point.tg_tokens_per_second = round(median_run(tgs), 2)
     point.wall_ms = round(median_run(walls), 2)
+    point.n_reps = int(stats["n"])
+    point.sd_tg = stats["sd"]
+    point.cv_pct = stats["cv_pct"]
+    point.mde_pct = stats["mde_pct"]
     return point
 
 
@@ -236,7 +264,10 @@ def run_config(
 
     result.load_seconds = round(server.load_seconds, 2)
     result.vram_mb_after_load = vram_used_mb()
-    client = Client(server.port, timeout=timeout)
+    # Pass a timeout only when one was asked for; otherwise let Client derive
+    # it per request. Passing None straight through would mean urlopen's
+    # "no timeout at all", which is the opposite of the intent.
+    client = Client(server.port) if timeout is None else Client(server.port, timeout=timeout)
     try:
         props = client.props()
         result.n_ctx_reported = int(
@@ -325,8 +356,12 @@ def write_outputs(results: list[RunResult], stamp: str) -> Path:
                     "prompt_tokens": point.actual_prompt_tokens,
                     "n_predict": point.n_predict,
                     "reps": point.reps,
+                    "n_used": point.n_reps,
                     "pp_tok_s": point.pp_tokens_per_second,
                     "tg_tok_s": point.tg_tokens_per_second,
+                    "sd_tg": point.sd_tg,
+                    "cv_pct": point.cv_pct,
+                    "mde_pct": point.mde_pct,
                     "ok": point.ok,
                     "error": point.error or run.server_error,
                 }
@@ -339,8 +374,12 @@ def write_outputs(results: list[RunResult], stamp: str) -> Path:
                     "prompt_tokens": 0,
                     "n_predict": 0,
                     "reps": 0,
+                    "n_used": 0,
                     "pp_tok_s": 0.0,
                     "tg_tok_s": 0.0,
+                    "sd_tg": 0.0,
+                    "cv_pct": 0.0,
+                    "mde_pct": 0.0,
                     "ok": False,
                     "error": run.server_error or "no measurements",
                 }
@@ -353,19 +392,21 @@ def write_outputs(results: list[RunResult], stamp: str) -> Path:
         writer.writerows(rows)
 
     md = [f"# Throughput sweep {stamp}", ""]
-    md.append("| config | ctx | prompt tok | PP tok/s | TG tok/s | ok |")
-    md.append("|---|---:|---:|---:|---:|:--:|")
+    # CV and MDE are shown because a TG number without them is not interpretable:
+    # at the ~0.9% run-to-run spread measured here, one rep cannot resolve an
+    # effect below ~3.6%, which is larger than several claims made from it.
+    md.append("| config | ctx | prompt tok | PP tok/s | TG tok/s | n | CV% | MDE% | ok |")
+    md.append("|---|---:|---:|---:|---:|---:|---:|---:|:--:|")
     for run in results:
         for point in run.measurements:
             md.append(
                 f"| {run.config} | {run.ctx} | {point.actual_prompt_tokens} | "
                 f"{point.pp_tokens_per_second:.1f} | {point.tg_tokens_per_second:.1f} | "
+                f"{point.n_reps} | {point.cv_pct:.2f} | {point.mde_pct:.2f} | "
                 f"{'yes' if point.ok else 'NO'} |"
             )
         if not run.measurements:
-            md.append(
-                f"| {run.config} | {run.ctx} | - | - | - | NO |"
-            )
+            md.append(f"| {run.config} | {run.ctx} | - | - | - | - | NO |")
     md_path = RESULTS_DIR / f"run-{stamp}.md"
     md_path.write_text("\n".join(md) + "\n")
 
@@ -409,7 +450,15 @@ def main(argv: list[str] | None = None) -> int:
     # 262144-token prefill legitimately takes ~12 minutes, so long runs are
     # opt-in rather than the default, and nothing can hang indefinitely.
     parser.add_argument(
-        "--timeout", type=float, default=300.0, help="per-request HTTP timeout in seconds"
+        "--timeout",
+        type=float,
+        default=None,
+        help=(
+            "override the per-request HTTP timeout in seconds. By default it is "
+            "DERIVED from the prompt size and n_predict, so it can never be "
+            "shorter than the prefill it wraps -- a 300s default against a 768s "
+            "262K prefill is what silently killed seven runs."
+        ),
     )
     parser.add_argument(
         "--max-seconds",

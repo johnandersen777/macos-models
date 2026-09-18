@@ -93,19 +93,13 @@ class Run:
 def measure(client: Any, prompt: str, max_tokens: int) -> Attempt:
     """One chat completion, timed, with token accounting from `usage`."""
     started = time.perf_counter()
-    payload = {
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": max_tokens,
-        "temperature": 0.0,
-        "stream": False,
-    }
-    req = urllib.request.Request(
-        client.base + "/v1/chat/completions",
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
+    # Routed through Client.chat: one HTTP choke point, and a timeout derived
+    # from the prompt rather than chosen per call site.
+    body = client.chat(
+        [{"role": "user", "content": prompt}],
+        max_tokens=max_tokens,
+        extra={"stream": False},
     )
-    with urllib.request.urlopen(req, timeout=client.timeout) as resp:
-        body = json.loads(resp.read().decode())
     wall_ms = (time.perf_counter() - started) * 1000.0
 
     choice = body["choices"][0]

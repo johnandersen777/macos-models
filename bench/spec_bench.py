@@ -31,7 +31,15 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import configs as cfg  # noqa: E402
-from llamacpp import BenchError, Server, Timings, vram_used_mb  # noqa: E402
+from llamacpp import (  # noqa: E402
+    BenchError,
+    MeasurementError,
+    Server,
+    Timings,
+    check_measurement,
+    summarize,
+    vram_used_mb,
+)
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 
@@ -204,33 +212,42 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             client = server.client()
-            client.timeout = args.timeout
+            if args.timeout:
+                client.timeout = args.timeout
             # Chat endpoint: this fork returns a `timings` block on
-            # /v1/chat/completions, so the numbers stay engine-side.
-            import urllib.request
-
-            payload = {
-                "messages": [{"role": "user", "content": PROMPT.format(module=MODULE)}],
-                "max_tokens": args.n_predict,
-                "temperature": 0.0,
-                # Thinking off, deliberately. This benchmark is about
-                # copy-heavy *output*, and Bonsai reasons by default: the first
-                # run spent all 400 tokens thinking and returned empty content,
-                # so the copied-code workload being measured never happened.
-                # ngram drafting matches generated text against the context, so
-                # reasoning prose is precisely the case where it cannot pay.
-                "chat_template_kwargs": {"enable_thinking": args.thinking == "on"},
-            }
-            req = urllib.request.Request(
-                client.base + "/v1/chat/completions",
-                data=json.dumps(payload).encode(),
-                headers={"Content-Type": "application/json"},
+            # /v1/chat/completions, so the numbers stay engine-side. Routed
+            # through Client.chat so the derived timeout applies.
+            body = client.chat(
+                [{"role": "user", "content": PROMPT.format(module=MODULE)}],
+                max_tokens=args.n_predict,
+                extra={
+                    # Thinking off, deliberately. This benchmark is about
+                    # copy-heavy *output*, and Bonsai reasons by default: the
+                    # first run spent all 400 tokens thinking and returned empty
+                    # content, so the copied-code workload being measured never
+                    # happened. ngram drafting matches generated text against
+                    # the context, so reasoning prose is precisely the case
+                    # where it cannot pay.
+                    "chat_template_kwargs": {"enable_thinking": args.thinking == "on"},
+                },
             )
-            with urllib.request.urlopen(req, timeout=args.timeout) as resp:
-                body = json.loads(resp.read().decode())
             timings = Timings.from_response(body, 0.0)
+            # This read used to be `body.get("content")`, a key that does not
+            # exist on a chat-completions response, so the sample was always
+            # empty -- the one field that would have made the empty-content
+            # failure visible in the artefact.
             content = (body["choices"][0].get("message") or {}).get("content") or ""
             drafts, accepted = parse_draft_stats(log)
+            # Refuse to record a run that measured nothing. `ok` used to default
+            # True, so a thinking-only completion was written out as a
+            # successful measurement with a real-looking rate.
+            check_measurement(
+                timings,
+                content=content,
+                expect_content=True,
+                drafts=drafts,
+                expect_spec=spec != "none",
+            )
             result = Result(
                 spec=spec,
                 tg_tokens_per_second=round(timings.predicted_per_second, 2),
@@ -241,7 +258,7 @@ def main(argv: list[str] | None = None) -> int:
                 drafts=drafts,
                 accepted=accepted,
                 acceptance_pct=round(100 * accepted / drafts, 1) if drafts else 0.0,
-                sample=(body.get("content") or "")[:120].replace("\n", " "),
+                sample=content[:160].replace("\n", " "),
             )
             results.append(result)
             print(

@@ -20,7 +20,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bench"))
 
 import bench as bench_mod  # noqa: E402
 import configs as cfg  # noqa: E402
-from llamacpp import Client, Server, Timings, vram_used_mb  # noqa: E402
+from llamacpp import (  # noqa: E402
+    Client,
+    MeasurementError,
+    Server,
+    Timings,
+    check_measurement,
+    derive_timeout,
+    estimate_seconds,
+    summarize,
+    vram_used_mb,
+)
 
 
 class FakeClient(Client):
@@ -182,6 +192,99 @@ class TestTimeBudget:
 
     def test_estimate_accounts_for_the_decode_leg(self) -> None:
         assert bench_mod.estimate_seconds(0, 2048) > bench_mod.estimate_seconds(0, 64)
+
+
+class TestMeasurementIntegrity:
+    """The measurement layer must not be able to record a measurement of nothing.
+
+    Both of these map to real incidents: a thinking-only completion returned
+    empty content and was written out with `ok: true`, and a zero-token decode
+    was persisted as `tg_tokens_per_second: 0`. A rate computed from zero
+    tokens is an absent measurement, not a slow one.
+    """
+
+    def test_zero_token_decode_is_rejected(self) -> None:
+        with pytest.raises(MeasurementError):
+            check_measurement(Timings(predicted_n=0))
+
+    def test_normal_decode_passes(self) -> None:
+        check_measurement(Timings(predicted_n=128, predicted_per_second=40.0))
+
+    def test_empty_content_is_rejected_when_expected(self) -> None:
+        with pytest.raises(MeasurementError) as excinfo:
+            check_measurement(Timings(predicted_n=400), content="", expect_content=True)
+        assert "thinking" in str(excinfo.value)
+
+    def test_content_is_not_required_for_raw_completions(self) -> None:
+        # bench.py measures engine throughput on a raw completion and does not
+        # inspect the text, so it must not demand content.
+        check_measurement(Timings(predicted_n=128), content=None, expect_content=False)
+
+    def test_speculation_enabled_but_no_drafts_is_rejected(self) -> None:
+        with pytest.raises(MeasurementError) as excinfo:
+            check_measurement(Timings(predicted_n=128), drafts=0, expect_spec=True)
+        assert "no drafts" in str(excinfo.value)
+
+    def test_every_failed_precondition_is_named(self) -> None:
+        with pytest.raises(MeasurementError) as excinfo:
+            check_measurement(
+                Timings(predicted_n=0), content="", expect_content=True,
+                drafts=0, expect_spec=True,
+            )
+        message = str(excinfo.value)
+        assert "0 tokens" in message and "thinking" in message and "no drafts" in message
+
+
+class TestDerivedTimeout:
+    """The estimator and the HTTP timeout must not be able to disagree.
+
+    That inconsistency is what silently killed seven 262K measurements: a 768s
+    prefill against a 300s client timeout, with results written only at the end.
+    """
+
+    def test_timeout_is_never_shorter_than_the_estimated_work(self) -> None:
+        for tokens in (0, 8_192, 32_768, 131_072, 262_144):
+            chars = tokens * 3  # the derive_timeout assumption
+            assert derive_timeout(chars, 128) >= estimate_seconds(tokens, 128)
+
+    def test_full_context_run_cannot_be_killed_mid_prefill(self) -> None:
+        # 262144 tokens must derive a timeout comfortably above the ~13 minutes
+        # the prefill actually takes.
+        assert derive_timeout(262_144 * 3, 128) > 900
+
+    def test_timeout_scales_with_the_prompt(self) -> None:
+        assert derive_timeout(10_000, 128) < derive_timeout(1_000_000, 128)
+
+
+class TestRepStatistics:
+    """Per-rep spread, because medians alone hid the noise floor."""
+
+    def test_reports_n_median_and_spread(self) -> None:
+        stats = summarize([100.0, 101.0, 99.0])
+        assert stats["n"] == 3
+        assert stats["median"] == 100.0
+        assert stats["sd"] > 0
+
+    def test_mde_shrinks_as_reps_rise(self) -> None:
+        one = summarize([100.0])["mde_pct"]
+        many = summarize([100.0, 100.5, 99.5, 100.2, 99.8, 100.1])["mde_pct"]
+        assert many < one
+
+    def test_single_rep_mde_is_large_not_zero(self) -> None:
+        # SD is undefined at n=1. Reporting MDE as 0 there would be the worst
+        # possible answer -- it would let a single-rep run pass any gate -- so
+        # the assumed CV is used and the result is honestly large.
+        stats = summarize([100.0])
+        assert stats["cv_source"] == "assumed"
+        assert stats["mde_pct"] > 3.0
+
+    def test_multi_rep_uses_the_measured_spread(self) -> None:
+        stats = summarize([100.0, 100.9])
+        assert stats["cv_source"] == "measured"
+        assert stats["mde_pct"] > 1.0
+
+    def test_empty_input_is_handled(self) -> None:
+        assert summarize([])["n"] == 0
 
 
 class TestArgParsing:
