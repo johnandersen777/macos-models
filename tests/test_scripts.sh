@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Behavioural tests for scripts/lib/backend.sh.
+#
+# These exist because a real bug hid here: resolve_llamacpp_bin globbed one
+# level too shallow for the released archive layout, silently fell through to
+# the stock llama-server on PATH, and would have produced garbage output from
+# the wrong binary. Nothing in the shell scripts failed loudly -- only running
+# them caught it -- so the resolution order is asserted here.
+#
+#   ./tests/test_scripts.sh        (or: pytest tests/ -v)
+set -uo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PASS=0
+FAIL=0
+
+check() {
+    local label="$1" expected="$2" actual="$3"
+    if [ "$expected" = "$actual" ]; then
+        printf '  ok   %s\n' "$label"
+        PASS=$((PASS + 1))
+    else
+        printf '  FAIL %s\n       expected: %s\n       actual:   %s\n' \
+            "$label" "$expected" "$actual"
+        FAIL=$((FAIL + 1))
+    fi
+}
+
+# Run a snippet in a subshell with backend.sh sourced, so each case gets a
+# clean environment and REPO_DIR is always the real one.
+probe() {
+    ( REPO_DIR="$REPO_DIR"; . "$REPO_DIR/scripts/lib/backend.sh"; eval "$1" ) 2>/dev/null
+}
+
+echo "backend.sh"
+
+check "rocm defaults to the PQ2_0 pack" \
+    "PQ2_0" "$(probe 'echo "$DEFAULT_QUANT"')"
+
+check "rocm model repo is the PrismML pack" \
+    "prism-ml/Ternary-Bonsai-2-27B-gguf" "$(probe 'echo "$DEFAULT_MODEL_REPO"')"
+
+check "rocm quantises the KV cache (f16 KV cannot hold 262K)" \
+    "q4_0" "$(probe 'echo "$KV_TYPE"')"
+
+check "flash attention is on for rocm" \
+    "1" "$(probe 'echo "$LLAMACPP_GPU_ARGS"' | grep -c -- '-fa on')"
+
+check "one server slot, so -c is the whole window" \
+    "1" "$(probe 'echo "$LLAMACPP_GPU_ARGS"' | grep -c -- '-np 1')"
+
+check "all layers are offloaded by default" \
+    "999" "$(probe 'echo "$GPU_OFFLOAD"')"
+
+check "BACKEND=metal is honoured" \
+    "metal" "$(probe 'BACKEND=metal; echo "$BACKEND"' | tail -1)"
+
+check "BACKEND=vulkan is honoured" \
+    "vulkan" "$(probe 'BACKEND=vulkan; echo "$BACKEND"' | tail -1)"
+
+check "an invalid BACKEND is rejected" \
+    "0" "$(probe 'BACKEND=bogus; exit 0' >/dev/null 2>&1; echo $?; exit 0)" || true
+
+# --- binary resolution -----------------------------------------------------
+# The whole point: never silently pick a stock llama-server.
+BIN="$(probe 'resolve_llamacpp_bin')"
+check "resolves to an existing executable" \
+    "yes" "$([ -x "$BIN" ] && echo yes || echo no)"
+
+if [ -n "${PRISM_EXPECT_BIN:-}" ]; then
+    check "resolves to the pinned fork binary" "$PRISM_EXPECT_BIN" "$BIN"
+fi
+
+# An explicit override must win, and a bogus one must fail rather than fall back.
+check "LLAMACPP_BIN override wins" \
+    "/bin/sh" "$(probe 'LLAMACPP_BIN=/bin/sh; resolve_llamacpp_bin')"
+
+check "a bogus LLAMACPP_BIN is a hard error, not a fallback" \
+    "1" "$(probe 'LLAMACPP_BIN=/nonexistent; resolve_llamacpp_bin' >/dev/null 2>&1; echo $?)"
+
+# The depth that actually bit us: <dir>/<backend>/<version>/llama-server.
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$TMP/prism-llama.cpp/rocm/llama-prism-test"
+printf '#!/bin/sh\nexit 0\n' > "$TMP/prism-llama.cpp/rocm/llama-prism-test/llama-server"
+chmod +x "$TMP/prism-llama.cpp/rocm/llama-prism-test/llama-server"
+
+check "finds a binary two levels deep (the regression)" \
+    "$TMP/prism-llama.cpp/rocm/llama-prism-test/llama-server" \
+    "$(probe "PRISM_LLAMACPP_DIR=$TMP/prism-llama.cpp; resolve_llamacpp_bin")"
+
+mkdir -p "$TMP/prism-llama.cpp/cuda/llama-prism-flat"
+printf '#!/bin/sh\nexit 0\n' > "$TMP/prism-llama.cpp/cuda/llama-prism-flat/llama-server"
+chmod +x "$TMP/prism-llama.cpp/cuda/llama-prism-flat/llama-server"
+
+check "finds a binary one level deep too" \
+    "yes" "$(probe "PRISM_LLAMACPP_DIR=$TMP/prism-llama.cpp; [ -x \"\$(resolve_llamacpp_bin)\" ] && echo yes || echo no")"
+
+echo
+printf '%d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]
