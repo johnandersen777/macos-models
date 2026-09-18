@@ -124,6 +124,23 @@ def median_run(values: list[float]) -> float:
     return statistics.median(values) if values else 0.0
 
 
+# Rough prefill rate at depth, used only to decide whether a measurement is
+# worth starting. Deliberately pessimistic: it exists to stop the harness
+# wandering into a 15-minute run, not to predict anything.
+PREFILL_TOKENS_PER_SECOND = 350.0
+# Decode rate floor, likewise pessimistic.
+DECODE_TOKENS_PER_SECOND = 8.0
+
+
+def estimate_seconds(prompt_tokens: int, n_predict: int) -> float:
+    """Worst-case wall time for one measurement, in seconds."""
+    return (
+        prompt_tokens / PREFILL_TOKENS_PER_SECOND
+        + n_predict / DECODE_TOKENS_PER_SECOND
+        + 5.0
+    )
+
+
 def measure_point(
     client: Client,
     config_name: str,
@@ -187,8 +204,16 @@ def run_config(
     binary: str,
     model: str,
     health_timeout: float,
+    timeout: float = 300.0,
+    max_seconds: float = 120.0,
+    allow_slow: bool = False,
 ) -> RunResult:
-    """Launch one server and measure every requested prompt size against it."""
+    """Launch one server and measure every requested prompt size against it.
+
+    Bounded on purpose: any single measurement estimated to blow the run's
+    time budget is skipped (and recorded as skipped) unless --allow-slow was
+    given, so an unattended sweep can never wander into a multi-minute run.
+    """
     result = RunResult(
         config=config_name,
         flags=flags,
@@ -204,13 +229,14 @@ def run_config(
     try:
         server.start(health_timeout=health_timeout)
     except BenchError as exc:
+        # str(exc) carries the log tail; the first line is the actual reason.
         result.server_error = str(exc)
-        print(f"    FAILED: {exc.splitlines()[0]}", flush=True)
+        print(f"    FAILED: {str(exc).splitlines()[0]}", flush=True)
         return result
 
     result.load_seconds = round(server.load_seconds, 2)
     result.vram_mb_after_load = vram_used_mb()
-    client = server.client()
+    client = Client(server.port, timeout=timeout)
     try:
         props = client.props()
         result.n_ctx_reported = int(
@@ -228,8 +254,32 @@ def run_config(
         flush=True,
     )
 
+    started = time.monotonic()
     try:
         for size in prompt_sizes:
+            elapsed = time.monotonic() - started
+            estimate = estimate_seconds(size, n_predict) * max(1, reps)
+            if not allow_slow and elapsed + estimate > max_seconds:
+                point = Measurement(
+                    config=config_name,
+                    ctx=ctx,
+                    target_prompt_tokens=size,
+                    n_predict=n_predict,
+                    reps=reps,
+                    ok=False,
+                    error=(
+                        f"skipped: est {estimate:.0f}s would exceed the "
+                        f"{max_seconds:.0f}s budget (use --allow-slow)"
+                    ),
+                )
+                result.measurements.append(point)
+                print(
+                    f"    prompt~{size:>7}  SKIPPED (~{estimate:.0f}s; "
+                    f"--allow-slow to run)",
+                    flush=True,
+                )
+                continue
+
             point = measure_point(client, config_name, ctx, size, n_predict, reps)
             result.measurements.append(point)
             if point.ok:
@@ -343,12 +393,35 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--prompts",
         type=parse_int_list,
-        default=[0, 8192, 32768, 131072, 262144],
+        # Fast by default: 0 and 8192 both measure in seconds. Larger sizes are
+        # opt-in because prefill is linear and gets slower with depth -- a
+        # 262144-token prefill alone is ~12 minutes at 350 tok/s.
+        default=[0, 8192],
         help="prompt sizes in tokens to measure inside the one running server",
     )
     parser.add_argument("--n-predict", type=int, default=128)
     parser.add_argument("--reps", type=int, default=3)
-    parser.add_argument("--health-timeout", type=float, default=900.0)
+    parser.add_argument(
+        "--health-timeout", type=float, default=180.0, help="seconds to wait for the server to come up"
+    )
+    # Every measurement is bounded twice over: a per-request HTTP timeout, and
+    # a whole-run budget that stops the sweep from starting anything new. A
+    # 262144-token prefill legitimately takes ~12 minutes, so long runs are
+    # opt-in rather than the default, and nothing can hang indefinitely.
+    parser.add_argument(
+        "--timeout", type=float, default=300.0, help="per-request HTTP timeout in seconds"
+    )
+    parser.add_argument(
+        "--max-seconds",
+        type=float,
+        default=120.0,
+        help="stop starting new measurements once the run has taken this long",
+    )
+    parser.add_argument(
+        "--allow-slow",
+        action="store_true",
+        help="permit measurements estimated to exceed --max-seconds (eg prompt=262144)",
+    )
     parser.add_argument(
         "--fit-only",
         action="store_true",
@@ -360,6 +433,18 @@ def main(argv: list[str] | None = None) -> int:
         if not Path(path).exists():
             print(f"missing {label}: {path}", file=sys.stderr)
             return 2
+
+    # Preflight: this model plus a 262144 q4_0 KV cache wants ~13.8 GiB, so a
+    # squatter makes every run fail with an opaque allocation error. Say so
+    # up front instead.
+    used_mb = vram_used_mb()
+    if used_mb is not None and used_mb > 4096:
+        print(
+            f"warning: {used_mb:.0f} MiB of VRAM is already in use, and this "
+            f"model needs ~14000 MiB at 262144 context.\n"
+            f"         Check for a stray server: pgrep -af llama-server",
+            file=sys.stderr,
+        )
 
     prompt_sizes = [] if args.fit_only else args.prompts
     if not args.fit_only:
@@ -379,6 +464,9 @@ def main(argv: list[str] | None = None) -> int:
                 binary=args.binary,
                 model=args.model,
                 health_timeout=args.health_timeout,
+                timeout=args.timeout,
+                max_seconds=args.max_seconds,
+                allow_slow=args.allow_slow,
             )
         )
 

@@ -140,11 +140,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--context-tokens",
         type=int,
-        default=2048,
+        default=1024,
         help="padding before the question, to put the turn at a realistic context size",
     )
-    parser.add_argument("--max-tokens", type=int, default=2048)
-    parser.add_argument("--health-timeout", type=float, default=900.0)
+    parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument("--health-timeout", type=float, default=180.0)
+    parser.add_argument(
+        "--timeout", type=float, default=300.0, help="per-request HTTP timeout in seconds"
+    )
+    parser.add_argument(
+        "--max-seconds",
+        type=float,
+        default=90.0,
+        help="stop starting new settings once the run has taken this long",
+    )
+    parser.add_argument(
+        "--settings",
+        default="",
+        help="comma-separated subset of settings to run (substring match)",
+    )
     args = parser.parse_args(argv)
 
     for path, label in ((args.binary, "binary"), (args.model, "model")):
@@ -160,7 +174,26 @@ def main(argv: list[str] | None = None) -> int:
     )
     base_flags = cfg.resolve(args.config)
 
-    for setting, extra in SETTINGS:
+    settings = SETTINGS
+    if args.settings:
+        wanted = [s.strip() for s in args.settings.split(",") if s.strip()]
+        settings = [s for s in SETTINGS if any(w in s[0] for w in wanted)]
+        if not settings:
+            print(f"no settings matched {args.settings!r}", file=sys.stderr)
+            return 2
+
+    # Bounded run: each setting costs a server start plus up to max_tokens of
+    # generation, so stop starting new ones once the budget is gone rather
+    # than letting the whole sweep run to completion unattended.
+    started = time.monotonic()
+    for setting, extra in settings:
+        if run.attempts and time.monotonic() - started > args.max_seconds:
+            print(
+                f"\n  stopping: {args.max_seconds:.0f}s budget reached "
+                f"after {len(run.attempts)} settings",
+                flush=True,
+            )
+            break
         port_flags = [*base_flags, *extra, "-c", str(args.ctx)]
         log = RESULTS_DIR / f"reasoning-{args.config}-{setting.replace(' ', '_')}.log"
         server = Server(
@@ -175,6 +208,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         try:
             client = server.client()
+            client.timeout = args.timeout
             # Pad the prompt so the question lands at a realistic context size;
             # thinking cost is somewhat context dependent.
             prompt, actual = build_prompt(client, args.context_tokens)

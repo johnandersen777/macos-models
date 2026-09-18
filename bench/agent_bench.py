@@ -96,10 +96,23 @@ def run_agent_session(
     turns: int,
     reply_tokens: int,
     grow_tokens: int,
+    max_seconds: float = 90.0,
 ) -> list[Turn]:
-    """Drive a synthetic multi-turn agent session, timing every turn."""
+    """Drive a synthetic multi-turn agent session, timing every turn.
+
+    Stops early once the budget is spent, so a long context cannot turn this
+    into an unattended multi-minute run.
+    """
     results: list[Turn] = []
+    started = time.monotonic()
     for index in range(turns):
+        if results and time.monotonic() - started > max_seconds:
+            print(
+                f"    stopping after {len(results)} turns: "
+                f"{max_seconds:.0f}s budget reached",
+                flush=True,
+            )
+            break
         # Turn 0 is the cold start: system prompt + nothing else. Each later
         # turn appends another user/assistant exchange, which is what a real
         # agent loop does.
@@ -165,12 +178,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default=cfg.MODEL)
     parser.add_argument("--configs", default="kv4")
     parser.add_argument("--ctx", type=int, default=262144)
-    parser.add_argument("--system-tokens", type=int, default=40000)
-    parser.add_argument("--turns", type=int, default=6)
+    # 8192 keeps the cold prefill to ~10s. Claude Code really sends ~40K, so
+    # pass --system-tokens 40000 to model it -- but that costs ~50s on turn 0,
+    # which is why it is not the default.
+    parser.add_argument("--system-tokens", type=int, default=8192)
+    parser.add_argument("--turns", type=int, default=4)
     parser.add_argument("--reply-tokens", type=int, default=64)
     parser.add_argument("--grow-tokens", type=int, default=2000)
     parser.add_argument("--no-cache", action="store_true")
-    parser.add_argument("--health-timeout", type=float, default=900.0)
+    parser.add_argument("--health-timeout", type=float, default=180.0)
+    parser.add_argument(
+        "--timeout", type=float, default=300.0, help="per-request HTTP timeout in seconds"
+    )
+    parser.add_argument(
+        "--max-seconds",
+        type=float,
+        default=90.0,
+        help="stop the session once it has taken this long",
+    )
     args = parser.parse_args(argv)
 
     for path, label in ((args.binary, "binary"), (args.model, "model")):
@@ -204,6 +229,7 @@ def main(argv: list[str] | None = None) -> int:
             run.load_seconds = round(server.load_seconds, 2)
             run.vram_mb_after_load = vram_used_mb()
             client = server.client()
+            client.timeout = args.timeout
             try:
                 props = client.props()
                 run.n_ctx_reported = int(
@@ -227,6 +253,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.turns,
                 args.reply_tokens,
                 args.grow_tokens,
+                max_seconds=args.max_seconds,
             )
         finally:
             server.stop()
