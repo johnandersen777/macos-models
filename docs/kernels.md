@@ -475,9 +475,25 @@ version of this item got wrong or omitted:
   reach for would silently do nothing. Source docs also suggest
   `--spec-draft-n-max 64` for ngram (`docs/speculative.md:176`), which is
   equally misleading.
-- **The ngram flag surface has never been varied.** `bench/spec_bench.py:118-123`
-  passes a bare `--spec-type` and nothing else. `size-m` (48), `min-hits` (1)
-  and the whole `ngram-mod` `n-*` set are at defaults in every measurement.
+- **The ngram flag surface has never been varied** — but the arms now exist,
+  so the sweep is one command rather than a code change. Ten arms in
+  `bench/spec_bench.py:118`, all except the first two untested: `size-m` off
+  its default of 48 (16/24/96), `min-hits` off 1 (2/4), and the
+  never-run-here `ngram-map-k4v` with and without `size-m 16`:
+
+  ```bash
+  python3 bench/spec_bench.py --config kv16 --ctx 32768 --runs \
+      none,ngram-simple,ngram-simple-m16,ngram-simple-m24,ngram-simple-m96,\
+  ngram-simple-h2,ngram-simple-h4,ngram-map-k4v,ngram-map-k4v-m16
+  ```
+
+  These are candidates, not recommendations: short drafts cost less to verify
+  at depth, and higher `min-hits` proposes less often, but nothing here has
+  been measured and the defaults may well win. `--spec-ngram-simple-size-n`
+  (lookup length, 12) is deliberately left alone — it is the one knob on this
+  surface with no theory behind it. A test in `tests/test_bench.py` refuses any
+  arm that reaches for `--spec-draft-n-max` and verifies each flag against the
+  fork's `arg.cpp` when the checkout is present.
 - **`ngram-map-k4v` is untested here** and is the variant upstream singles out
   for "a lot of longer repetitions" with a short high-precision draft
   (`docs/speculative.md:190-199`); it is not in `bench/configs.py` at all.

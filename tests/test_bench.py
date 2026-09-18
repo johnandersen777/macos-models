@@ -10,6 +10,8 @@ need the real server live in test_model_e2e.py and skip when it is absent.
 from __future__ import annotations
 
 import json
+import os
+import re
 import struct
 import subprocess
 import sys
@@ -22,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bench"))
 import bench as bench_mod  # noqa: E402
 import configs as cfg  # noqa: E402
 import env_record  # noqa: E402
+import spec_bench  # noqa: E402
 from llamacpp import (  # noqa: E402
     Client,
     MeasurementError,
@@ -690,3 +693,80 @@ class TestRunsAreDistinguishable:
         source = Path(bench_mod.__file__).read_text()
         assert "AMD Ryzen 7 7700X" not in source
         assert "Radeon RX 9070 XT" not in source
+
+
+class TestSpeculationArms:
+    """The ngram arms are a flag surface, and one flag on it is a trap.
+
+    None of the tuning arms has been run. What is checkable without a GPU is
+    that each one is a *well-formed* invocation and that no arm reaches for the
+    flag that does nothing.
+    """
+
+    def test_every_arm_sets_a_spec_type_with_paired_values(self) -> None:
+        # "none" is the control arm -- no speculation at all, so no flags. Every
+        # other arm must name its type and pair each flag with a value.
+        assert spec_bench.SPEC_FLAGS["none"] == []
+        for name, flags in spec_bench.SPEC_FLAGS.items():
+            if name == "none":
+                continue
+            assert flags[:1] == ["--spec-type"], f"{name} does not set --spec-type"
+            assert len(flags) % 2 == 0, f"{name} has a dangling flag: {flags}"
+            for flag, value in zip(flags[::2], flags[1::2]):
+                assert flag.startswith("--"), f"{name}: {flag!r} is not a flag"
+                assert value and not value.startswith("--"), (
+                    f"{name}: {flag} has no value (got {value!r})"
+                )
+
+    def test_no_arm_reaches_for_the_draft_model_flag(self) -> None:
+        # --spec-draft-n-max is for draft *models*. For the ngram types the
+        # draft length is size_m (common/speculative.cpp:3047-3048), so this
+        # flag would silently change nothing -- which is how the surface went
+        # unvaried through every measurement in bench/RESULTS.md.
+        for name, flags in spec_bench.SPEC_FLAGS.items():
+            assert "--spec-draft-n-max" not in flags, name
+            assert "--spec-draft-n-min" not in flags, name
+
+    def test_arm_names_survive_the_runs_list(self) -> None:
+        # --runs is a comma-separated list and main() rejects unknown names, so
+        # a name must not carry the separator or surrounding whitespace.
+        for name in spec_bench.SPEC_FLAGS:
+            assert "," not in name, name
+            assert name.strip() == name, name
+            assert name, "an empty arm name cannot be selected"
+
+    def test_arms_are_distinct(self) -> None:
+        seen: dict[tuple[str, ...], str] = {}
+        for name, flags in spec_bench.SPEC_FLAGS.items():
+            key = tuple(flags)
+            assert key not in seen, f"{name} duplicates {seen[key]}'s flags"
+            seen[key] = name
+
+    def test_every_flag_exists_in_the_fork_it_runs_against(self) -> None:
+        """A flag that the binary rejects would waste a server launch per arm."""
+        fork = Path(os.environ.get("PRISM_SRC", Path.home() / "src" / "prism-llama-src"))
+        arg_cpp = fork / "common" / "arg.cpp"
+        if not arg_cpp.exists():
+            pytest.skip(
+                f"{arg_cpp} is absent -- the fork is a separate checkout and is not "
+                "part of this repo. Run this on a box that has it."
+            )
+        # Options are registered as {"--flag"} or {"--flag", "--alias"} in
+        # add_opt(common_arg(...)) calls; match the quoted spellings.
+        registered = set(re.findall(r'"(--[a-z0-9-]+)"', arg_cpp.read_text()))
+        wanted = {flag for flags in spec_bench.SPEC_FLAGS.values() for flag in flags[::2]}
+        missing = sorted(wanted - registered)
+        assert not missing, f"flags absent from {arg_cpp}: {missing}"
+
+    def test_arm_type_names_exist_in_the_fork(self) -> None:
+        fork = Path(os.environ.get("PRISM_SRC", Path.home() / "src" / "prism-llama-src"))
+        speculative = fork / "common" / "speculative.cpp"
+        if not speculative.exists():
+            pytest.skip(f"{speculative} is absent (the fork is a separate checkout)")
+        source = speculative.read_text()
+        for name, flags in spec_bench.SPEC_FLAGS.items():
+            if flags == ["--spec-type", "none"] or name == "none":
+                continue
+            for flag, value in zip(flags[::2], flags[1::2]):
+                if flag == "--spec-type":
+                    assert f'"{value}"' in source, f"{name}: no spec type {value!r} in the fork"

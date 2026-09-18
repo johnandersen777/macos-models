@@ -115,12 +115,41 @@ PROMPT = (
     "complete updated file. Output only the code."
 )
 
+# Arms are name -> extra server flags. Every arm below the first block has
+# never been run here, so none of them is a recommendation: they exist so the
+# flag surface can be swept in one command instead of being re-derived.
+#
+# The draft length is `size_m`, NOT `--spec-draft-n-max`. That flag is for
+# draft *models*; for the ngram types `common_speculative_n_max` reads
+# `spec->ngram_simple.size_m` (fork common/speculative.cpp:3047-3048), whose
+# default is 48 (common/common.h:361). A reader reaching for
+# `--spec-draft-n-max` would silently change nothing -- which is how this
+# surface went unvaried through every measurement in bench/RESULTS.md.
+# `--spec-ngram-simple-size-n` (the lookup ngram length, default 12) is left
+# at its default in all arms; it is the one knob here with no theory behind it.
 SPEC_FLAGS = {
     "none": [],
     "ngram-simple": ["--spec-type", "ngram-simple"],
     "ngram-mod": ["--spec-type", "ngram-mod"],
     "ngram-map-k": ["--spec-type", "ngram-map-k"],
     "ngram-cache": ["--spec-type", "ngram-cache"],
+    # Shorter drafts. A long draft only pays when the verify batch is cheap;
+    # at depth the verify batch reads the KV for every drafted token.
+    "ngram-simple-m16": ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "16"],
+    "ngram-simple-m24": ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "24"],
+    "ngram-simple-m96": ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "96"],
+    # Require more evidence before proposing, so fewer drafts are wasted.
+    "ngram-simple-h2": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-min-hits", "2",
+    ],
+    "ngram-simple-h4": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-min-hits", "4",
+    ],
+    # The variant upstream singles out; never tested on this box.
+    "ngram-map-k4v": ["--spec-type", "ngram-map-k4v"],
+    "ngram-map-k4v-m16": [
+        "--spec-type", "ngram-map-k4v", "--spec-ngram-map-k4v-size-m", "16",
+    ],
 }
 
 # llama.cpp logs draft/accept counts per slot; the exact wording moves between
