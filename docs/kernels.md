@@ -125,36 +125,48 @@ GDN state is fixed-size because `mem_size = n_seq_max = 1` with `-np 1`
 (`llama-recurrent.cpp:99-101`). The rows fast path is off on ROCm by design
 (`qwen35.cpp:159-161`). ~192 MB/step, constant. **Do not optimise the SSM path.**
 
-### Found: the Prism types decode at 1 warp per block
+### Tried and reverted: nwarps=8 for the Prism types
 
 `calc_nwarps` (`mmvq.cu:406`) returns **8** warps for the simple vec_dot types
-on RDNA4 when `ncols_dst == 1` — Q4_0, Q4_1, Q5_*、 Q8_0, Q2_K, Q4_K, Q5_K,
-Q6_K, IQ4_NL, IQ4_XS — and **1** for everything else, on the stated grounds
-that complex vec_dots regress from register pressure and lookup-table
-contention at higher thread counts.
+on RDNA4 when `ncols_dst == 1` — Q4_0, Q4_1, Q5_*, Q8_0, Q2_K, Q4_K, Q5_K,
+Q6_K, IQ4_NL, IQ4_XS — and **1** for everything else. `PQ2_0`/`Q2_0`/`Q1_0`
+are not in that list, and the fork tunes them for NVIDIA
+(`mmvq.cu:298`) without any AMD equivalent, which reads as an omission.
 
-`PQ2_0`, `Q2_0` and `Q1_0` are not in that list. Every Bonsai model therefore
-decodes with **one warp per block**, while the closest comparable shape
-(Q4_0 — also a dp4a over unpacked codes with no lookup tables) gets eight.
+**It is not one, and adding them regresses.** The arithmetic:
 
-This looks like an omission rather than a decision: the table predates the
-Prism types, and the fork tunes them explicitly for NVIDIA
-(`mmvq.cu:298`, `type == GGML_TYPE_PTQ1_0 && GGML_CUDA_CC_IS_NVIDIA(cc)`) while
-having no AMD equivalent anywhere. Their `vec_dot` is the same shape as Q4_0's,
-so the reasoning behind the 8-warp list applies unchanged.
+```
+blocks_per_iter   = vdr * nwarps * warp_size / qi     // vdr=1, qi=4, warp=32
+                  = 8 * nwarps
+blocks_per_row_x = ncols_x / qk                        // PQ2_0 qk=128
+                  = 40 for K=5120, 48 for 6144, 136 for 17408
+```
 
-The fork agrees these types need latency hiding, and only did it for NVIDIA.
-The GB10 path (`mmvq.cu:670-700`) prefetches a K iteration ahead with the
-comment *"These packed AoS formats are scoreboard-latency bound on GB10"* —
-and it is guarded `#if defined(__CUDA_ARCH__) && !defined(GGML_USE_HIP)`, so
-AMD never gets it. On RDNA4 the same latency-bound format runs at one warp per
-block, i.e. with the least parallelism available to hide that latency.
+`nwarps=1` gives `blocks_per_iter = 8`, which divides 40, 48 and 136 exactly —
+5 balanced iterations per thread at K=5120, with no cross-warp reduction.
+`nwarps=8` gives 64 > 40, so every thread does **exactly one iteration and
+37.5% of the 256 threads sit idle**, then pay for an 8-warp shared-memory
+reduction to produce a single row value. The Q4_0 result this pattern was
+copied from (upstream PR #19478) has 4x smaller blocks, so the same warp count
+covers all of K there and over-provisions here.
 
-Patch: `rdna4-prism-mmvq-nwarps` in the fork clone
-(`/home/johnandersen777/src/prism-llama-src`), one added case list in
-`calc_nwarps`. Decode GEMV is ~70% of time at low depth, so this is the
-highest-leverage kernel change identified so far. If it lands, the natural
-follow-up is an AMD equivalent of the GB10 prefetch.
+Measured with `bench/compare_bins.sh` against the release binary, same config,
+f16 KV, two prompt sizes:
+
+| prompt tokens | baseline TG | nwarps=8 TG | delta |
+|---:|---:|---:|---:|
+| 12 | 47.6 | 43.5 | **-8.6%** |
+| 32,534 | 39.4 | 39.1 | -0.8% |
+
+Reverted in the fork (`b40ac1f` reverts `bfa9b43`). The general lesson from the
+upstream PRs above is that the right warp count is type- *and shape*-specific
+and is usually **lower** than the Q4_0 value, not higher.
+
+The GB10-prefetch observation below still stands as a lead, but note upstream's
+own reasoning for gating prefetch to one part: *"on the higher-bandwidth parts
+the kernel has little exposed latency left to hide and the extra requests cost
+more than they save"* (PR #26705), with only +2.6% measured where it was
+enabled.
 
 Measured against the prebuilt release binary; the build and the numbers decide
 whether it stays.
@@ -270,27 +282,114 @@ Only needed if a kernel change is actually warranted. The prebuilt binary is
 fine otherwise.
 
 ```bash
-sudo dnf install -y ccache ninja-build          # ~30 min per build without these
-
-git clone -b prism https://github.com/PrismML-Eng/llama.cpp.git
-cd llama.cpp
-cmake -B build -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1201 \
-    -DLLAMA_CURL=OFF \
-    -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-    -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-    -DCMAKE_HIP_COMPILER_LAUNCHER=ccache
-cmake --build build -j 16 --target llama-server
+sudo dnf install -y ccache ninja-build
+scripts/build_prism.sh          # configure (first run) + build llama-server
+scripts/build_prism.sh --clean  # reconfigure from scratch; the ccache survives
 ```
 
-`ccache` matters here: the cold HIP build compiles a few hundred translation
-units for gfx1201 and takes 20-30 minutes, so without it every experiment on a
-kernel costs half an hour before you learn anything. With a warm cache only the
-file you edited recompiles.
+The fork is already checked out at `~/src/prism-llama-src` on branch
+`rdna4-prism-mmvq-nwarps`; `PRISM_SRC` / `BUILD_DIR` / `TARGET` / `JOBS`
+override the defaults. The wrapper refuses to operate on the legacy `build/`
+tree, which is the known-good reference and stays as it is.
 
-If the release binary ever needs to be reproduced exactly, note that it is a
-*fat* build with many `AMDGPU_TARGETS`; building only for gfx1201 is faster but
-produces a binary that will not run on other AMD cards.
+What it runs:
+
+```bash
+cmake -S ~/src/prism-llama-src -B ~/src/prism-llama-src/build-ninja -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1201 \
+    -DLLAMA_CURL=OFF \
+    -DCMAKE_HIP_COMPILER=/opt/rocm-7.2.1/lib/llvm/bin/clang++ \
+    -DCMAKE_C_COMPILER_LAUNCHER=/usr/bin/ccache \
+    -DCMAKE_CXX_COMPILER_LAUNCHER=/usr/bin/ccache \
+    -DCMAKE_HIP_COMPILER_LAUNCHER=/usr/bin/ccache
+cmake --build ~/src/prism-llama-src/build-ninja -j 16 --target llama-server
+```
+
+`ccache` matters here: the cold HIP build compiles 458 translation units — 145
+of them HIP device TUs for gfx1201 — and takes 20-30 minutes, so without it
+every experiment on a kernel costs half an hour before you learn anything.
+
+### The measured edit loop
+
+| | |
+|---|---|
+| translation units, cold build | 458 (145 HIP device TUs) |
+| objects per configuration | 113 MB, 79 MB of it HIP |
+| `mmvq.cu.o`, cold (ccache miss) | 17-18 s |
+| `mmvq.cu.o`, cached (ccache hit) | 20 ms (~900x) |
+| a hit on any other untouched TU | ~20 ms |
+
+So an iteration is: the one TU you edited recompiles (~18 s), the other 457
+restore from the cache, then the link. The link is the remaining floor and is
+not measured here.
+
+**The first build in `build-ninja` is still a full cold build** (20-30 min):
+`build/` was compiled without ccache, so none of its objects are reusable. That
+one build is what populates the cache; every rebuild after it is fast.
+
+### ccache settings
+
+One non-default setting, in `~/.config/ccache/ccache.conf`:
+
+```
+max_size = 100G
+```
+
+Everything else was tested and deliberately left at the default:
+
+- **`sloppiness` — empty.** `include_file_mtime` / `include_file_ctime` are not
+  needed: rewriting a header with *identical content* (so mtime and ctime both
+  change) still hits, because ccache re-hashes any file whose stat changed.
+  `time_macros` is not needed either — no `__TIME__` / `__DATE__` /
+  `__TIMESTAMP__` appears anywhere in `/opt/rocm-7.2.1/include`,
+  `/opt/rocm-7.2.1/lib/llvm/lib/clang` or the ggml sources, and a control TU
+  with `__TIME__` in a header was used to confirm the miss it would prevent.
+  `pch_defines` is moot: this build uses no precompiled headers. Leaving
+  sloppiness empty keeps the cache sound — nothing is assumed unchanged.
+- **`compression` — default (true).** A cached restore is 18 ms compressed
+  against 17 ms uncompressed, i.e. within noise, so compression costs nothing
+  measurable here and saves disk.
+- **`compiler_type` — default (auto).** ccache detects the ROCm `clang++` as
+  `clang` on its own: with `CCACHE_DEBUG=1` the HIP invocation logs
+  `Compiler type: clang`. Setting `CCACHE_COMPILERTYPE=clang` is unnecessary.
+- **`compiler_check` — default (mtime)**, so an in-place ROCm upgrade
+  invalidates the cache rather than silently reusing stale objects.
+- **`max_size = 100G`** is headroom, not the fix for a measured thrash: one
+  configuration is only 113 MB of objects, so even the 5 GiB default would hold
+  dozens of them. 100 GiB covers many branches, flag variants and the fat
+  multi-gfx build, and ccache only occupies what it actually stores.
+
+### Confirming HIP really goes through ccache
+
+`CMAKE_HIP_COMPILER_LAUNCHER` is honoured, not ignored: the generated rule for
+every HIP TU interpolates `${LAUNCHER}`, and the edge for `mmvq.cu.o` carries
+`LAUNCHER = /usr/bin/ccache` in front of
+`/opt/rocm-7.2.1/lib/llvm/bin/clang++`, with `--offload-arch=gfx1201` in
+`$FLAGS`. The behavioural proof is the counters moving: a cold `mmvq.cu.o`
+gives `Cacheable calls 1/1, Misses 1`, and re-running the same target gives
+`Hits 1`.
+
+One trap when checking cache correctness: a cached object is **not**
+byte-identical to a direct compile. clang derives its `-frandom-seed` from the
+`-o` path and ccache compiles to a private temp path, so the seed differs — and
+with it the `__hip_cuid_*` compilation-unit symbol and a few internal symbol
+names. Compiling to two different `-o` filenames directly shows the same
+divergence with ccache not involved. External symbols are otherwise identical
+(`nm -g`) and the object links and runs normally, so use `nm -g`, not `cmp`, if
+you ever want to verify this.
+
+### Caveats
+
+- gfx1201-only is faster for iteration but produces a binary that will not run
+  on other AMD cards. The released binary is a *fat* build with many
+  `AMDGPU_TARGETS` — if it ever needs to be reproduced exactly, build fat.
+- Cache entries are keyed partly on the build directory's absolute path
+  (`hash_dir` default), so `build/` and `build-ninja/` never share objects.
+- `--offload-arch=gfx1201` is part of the flags, so changing `AMDGPU_TARGETS`
+  is a cold rebuild.
+- ccache hashes the compiler binary but not ROCm's `clang++.cfg` / `rocm.cfg`
+  (currently just `-Wl,--enable-new-dtags`, `--rocm-path`, `-frlib-add-rpath`).
+  Only a concern if ROCm rewrites those in place.
 
 Note the fork has **no** `GGML_HIP_ROCWMMA_FATTN` option — it was removed, so
 that is not a lever here. `GGML_HIP_MMQ_MFMA` targets CDNA (RDNA4 has no MFMA)
