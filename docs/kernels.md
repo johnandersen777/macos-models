@@ -546,21 +546,29 @@ Expected **<=8% end-to-end**; low ceiling, known-tricky. Falsifier:
 window (check the counter names exist on gfx1201 with `rocprofv3 --list-avail`
 first). Void if `mul_mat_vec_q<PQ2_0>` already sustains >=540 GB/s.
 
-**7. The PQ2_0 PREFILL tile loader still uses software byte-permutes -- the
-biggest cheap win on this page.** `ggml_cuda_mmq_load_tiles_pq2_0` starts at
-`mmq-load-tiles.cuh:180` and runs **four `__byte_perm` calls per 16-bit word**
-(`:223-226`) to expand the 2-bit symbol LUT. The file contains 22 `__byte_perm`
-and **zero** `amdgcn_perm`, while the *decode* path was already converted
-(`vecdotq.cuh:696-704`, `:975-977`). HIP implements `__byte_perm` as a
-~10-instruction software routine -- the fork says so itself at
-`vecdotq.cuh:684`. Upstream PR #26753 made exactly this substitution on gfx1201
-and measured **PP128 +46.8%, PP256 +46.7%, PP512 +40.4%, TG128 flat**; our pin
-`b10685` predates it. Prefill only, so it does nothing for decode -- but it is
-~30 minutes of work, produces numerically identical bytes, and prefill is what
-an agent turn actually waits on if item 4 turns out badly. Falsifier:
-`./bench/compare_bins.sh <control> <patched>` -- PP must move, TG must not.
-Overturned if PP512 moves <10% (that would mean the real build already
-strength-reduces `__byte_perm`).
+**7. [TRIED, NEUTRAL] The PQ2_0 prefill tile loader byte-permute backport.**
+`ggml_cuda_mmq_load_tiles_pq2_0` (`mmq-load-tiles.cuh:180`) runs four
+`__byte_perm` calls per 16-bit word to expand the 2-bit symbol LUT, while the
+*decode* path uses the hardware permute (`vecdotq.cuh:700`). The fork's own
+comment at `vecdotq.cuh:684` says "HIP implements `__byte_perm` as a software
+routine", and upstream PR #26753 reports PP512 +40.4% on gfx1201 from the
+substitution. It does not reproduce here.
+
+Substituting `__builtin_amdgcn_perm` in both loaders (PQ2_0 and Q2_0) and
+measuring against a same-recipe control at n=3:
+
+| prompt | control PP | patched PP | delta |
+|---:|---:|---:|---:|
+| 512 | 916.4 | 907.4 | -1.0% |
+| 4096 | 944.9 | 941.3 | -0.4% |
+| 8192 | 895.4 | 893.9 | -0.2% |
+
+within-arm CVs 0.4-0.8%, decode flat. Patched as `112885d`, reverted `928b1ab`.
+**The likely explanation is that clang 22 (ROCm 7.2.1) already lowers
+`__byte_perm` to `v_perm_b32`**, so the "software routine" the comment warns
+about no longer exists in generated code -- or the tile loader is not what
+bounds prefill at these sizes. The honest reading is the second: this measures
+neutral on this toolchain, whatever upstream saw on theirs.
 
 **8. The decode GEMV keeps ONE weight load in flight per SIMD and is not
 software-pipelined.** Read out of the shipped `mmvq.cu.o` gfx1201 code object

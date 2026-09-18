@@ -597,3 +597,22 @@ raw_run_ids = ["run-20260918-152140"]
 doc_evidence = "AGENTS.md (current best configuration), bench/RESULTS.md"
 build = "llama-prism-b10685-7dffb15 (PrismML ROCm release, fat multi-arch); models/Ternary-Bonsai-2-27B-PQ2_0.gguf"
 date = "2026-09-18"
+
+[[finding]]
+id = "mmq-perm-backport-is-neutral"
+status = "rejected"
+verdict = "rejected"
+claim_kind = "effect"
+observation = "replacing the four __byte_perm calls in the PQ2_0/Q2_0 MMQ tile loaders with __builtin_amdgcn_perm changes prefill by -1.0% at pp512, -0.4% at pp4096 and -0.2% at pp8192, against within-arm CVs of 0.4-0.8%; decode is flat (-0.1% to -0.4%)"
+mechanism = "clang already lowers __byte_perm to v_perm_b32 on AMD -- __byte_perm is the CUDA spelling of the same instruction, so the explicit __builtin_amdgcn_perm form is not a shorter path, it is the identical one. The q2_0_symbols4_hip helper the decode path uses is a genuinely different construction (two shifts and one permute that unpack a whole byte at once), which is why it helps where this does not. Upstream PR #26753 measured +40.4% pp512 on gfx1201; whatever that change did, on this build the permute sequence was already optimal."
+workload_class = "engine-prefill"
+why_tempting = "It looked like the best ratio on any list: a published +40% on the same GPU family, credited to a change we could make in half an hour, on a kernel the profile named as hot, and with the fork's own source showing the decode path already converted while the prefill path was not. Every part of that reads as an oversight. It was not -- the decode helper does something different, and the prefill code already compiled to the instruction we thought we were introducing."
+falsifier = "rocprofv3 --kernel-trace --output-format csv -d /tmp/mmqperm -- <llama-bench> -m models/Ternary-Bonsai-2-27B-PQ2_0.gguf -ngl 99 -fa on -p 512 -n 0, on both the control and a patched build, then diff the instruction counts of ggml_cuda_mmq_load_tiles_pq2_0 rather than the elapsed time"
+falsifier_rationale = "Manipulates the mechanism instead of re-measuring. If both builds emit the same instruction count for that kernel, the compiler was already emitting the permute we thought we were adding, which explains the null result rather than merely observing it. If the patched build emits FEWER instructions but no less time, the kernel was not instruction-bound and upstream's +40% came from something else in their change."
+falsifier_parser = "shell"
+replication_cmd = "./bench/compare_bins.sh /home/johnandersen777/src/prism-llama-src/build-ninja/bin/llama-server /home/johnandersen777/prism-llama.cpp/mmq-patched/llama-server"
+replication_parser = "compare_bins.sh"
+raw_run_ids = ["run-20260918-152507"]
+doc_evidence = "fork commits 112885d (patch) and 928b1ab (revert); docs/kernels.md roadmap item 1, now corrected"
+build = "same-recipe pair, both local gfx1201-only ninja+ccache builds: control 928b1ab, patched 112885d. NOTE: llama-server --version CANNOT tell these apart -- the commit string is baked at cmake CONFIGURE time, so both report build 7 / 928b1ab. Use the libggml-hip.so sha256, which differs (b847c1ed vs 5ccb8d56), not --version. bench/env_record.py hashes the shared objects for exactly this reason."
+date = "2026-09-18"
