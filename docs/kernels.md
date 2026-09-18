@@ -270,11 +270,27 @@ Only needed if a kernel change is actually warranted. The prebuilt binary is
 fine otherwise.
 
 ```bash
+sudo dnf install -y ccache ninja-build          # ~30 min per build without these
+
 git clone -b prism https://github.com/PrismML-Eng/llama.cpp.git
 cd llama.cpp
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1201
-cmake --build build -j 16
+cmake -B build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1201 \
+    -DLLAMA_CURL=OFF \
+    -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+    -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+    -DCMAKE_HIP_COMPILER_LAUNCHER=ccache
+cmake --build build -j 16 --target llama-server
 ```
+
+`ccache` matters here: the cold HIP build compiles a few hundred translation
+units for gfx1201 and takes 20-30 minutes, so without it every experiment on a
+kernel costs half an hour before you learn anything. With a warm cache only the
+file you edited recompiles.
+
+If the release binary ever needs to be reproduced exactly, note that it is a
+*fat* build with many `AMDGPU_TARGETS`; building only for gfx1201 is faster but
+produces a binary that will not run on other AMD cards.
 
 Note the fork has **no** `GGML_HIP_ROCWMMA_FATTN` option — it was removed, so
 that is not a lever here. `GGML_HIP_MMQ_MFMA` targets CDNA (RDNA4 has no MFMA)
