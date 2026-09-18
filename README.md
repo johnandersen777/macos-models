@@ -17,7 +17,13 @@ Measured on this box (AMD RX 9070 XT, 16 GB, ROCm 7.2.1):
 | Model | Ternary-Bonsai-2-27B `PQ2_0` (2.13 bpw, 7.21 GB) |
 | Context | **262,144 tokens**, KV quantised to `q4_0` |
 | VRAM at full context | ~13.8 GiB of 15.9 GiB |
-| Decode | see [bench/RESULTS.md](bench/RESULTS.md) |
+| Decode | 44 tok/s empty context, 38 at 8K, 25 at 32K |
+| Prefill | ~880 tok/s at 8K, ~450 at 76K |
+
+Decode falls off as the context fills, and prefill falls off faster still —
+for a coding agent the prompt cache matters more than any of these raw rates,
+because Claude Code re-sends ~40K tokens of system prompt and tool schemas on
+every single turn. Full curve and the reasoning: [bench/RESULTS.md](bench/RESULTS.md).
 
 ## Architecture
 
