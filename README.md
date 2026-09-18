@@ -127,21 +127,35 @@ Everything is env-driven; see the header comments in `scripts/run_llamacpp.sh`.
 | Var | Default | Why it matters |
 |---|---|---|
 | `CTX_SIZE` | `262144` | Full window. Costs KV. |
-| `KV_TYPE` | `q4_0` | **The** lever. f16 KV is 64 KiB/token = 16 GiB at 262K; q4_0 is ~4.5 GiB and is what makes the full window fit. |
+| `KV_TYPE` | `auto` | **The** decode lever. Resolves to the widest type the context can afford: `f16` ≤ 64K, `q8_0` ≤ 128K, `q4_0` above. |
 | `THINKING` | `on` | Bonsai is a reasoning model. |
 | `REASONING_BUDGET` | `0` | `0` = unlimited. A few thousand bounds a long agent turn. |
 | `GPU_OFFLOAD` | `999` | All layers on the GPU. |
 | `LLAMACPP_BIN` | auto | Path to the fork's `llama-server`. |
 
-### Why q4_0 KV, and why `-fa on`
+### Why the KV type is chosen by context, and why `-fa on`
 
 The model has 64 blocks; only 16 are full attention
 (`full_attention_interval: 4`), the other 48 are linear/SSM. Only those 16
 hold a KV cache — at 64 KiB/token in f16 that is **16 GiB at 262,144 tokens**,
-i.e. the entire card. Quantising to q4_0 brings it to ~4.5 GiB, leaving room
-for the 7.21 GB of weights inside 15.9 GiB. Quantised KV requires flash
-attention, and the ternary kernels are written against the FA path anyway, so
-`-fa on` is mandatory rather than optional.
+i.e. the entire card. So the full window needs a quantised cache.
+
+But quantising it is not free, and the cost runs *opposite* to the byte
+counts. At a fixed 32,534-token context:
+
+| `KV_TYPE` | decode | VRAM |
+|---|---:|---:|
+| `f16` | **41.4 tok/s** | 10291 MB |
+| `q8_0` | 34.4 tok/s | 9416 MB |
+| `q4_0` | 25.1 tok/s | 8977 MB |
+
+The smallest cache is 65% *slower*: the quantised attention path costs more per
+byte than the bytes it saves. Hence `auto` — take the widest type that fits and
+step down only as far as the context forces. Only the full 262K window is
+actually stuck with `q4_0`; `f16` and `q8_0` both OOM there.
+
+Quantised KV requires flash attention, and the ternary kernels are written
+against the FA path anyway, so `-fa on` is mandatory rather than optional.
 
 ## Benchmarking
 

@@ -156,6 +156,37 @@ make the mask term head-independent at `:280-281`; dispatch when
 materialises an f16 copy of the entire KV cache *on every op* — ~4.9 GB/step at
 32K against the current 3.6 GB.
 
+### Profiled: where decode time actually goes
+
+`./bench/profile_kernels.sh` (rocprofv3, decode at **32,768 tokens of depth** —
+profiling at depth 0 is useless here, see the note in the script). Shares are
+what matters; tracing serialises dispatches, so the absolute times are
+inflated and llama-bench's own tok/s under the profiler is meaningless.
+
+| kernel | share at depth 0 | share at depth 32K |
+|---|---:|---:|
+| `mul_mat_vec_q<PQ2_0, ...>` (weights, decode GEMV) | ~70% | ~9% |
+| `mul_mat_q<PQ2_0, 128>` (weights, MMQ) | — | ~32% |
+| `flash_attn_tile<256, 256, 16, Q4_0>` | — | ~26% |
+| `flash_attn_ext_vec<256, 1, Q4_0, Q4_0>` | ~6% | ~18% |
+| `gated_delta_net_cuda` | ~2% | ~5% |
+| `fwht_cuda_block<1024, 256>` | ~3% | ~1% |
+
+Two things follow.
+
+**Attention becomes the dominant cost as context fills** — ~6% at depth 0
+against ~44% at 32K (tile + vec together). That is the context slope, located.
+The weight GEMV drops to ~9% at depth, which is the same absolute work as
+before; it is the attention term that grew.
+
+**The Hadamard transform is not a target.** `fwht_cuda_block` is ~1-3%. Nor is
+the SSM path: `gated_delta_net_cuda` is ~2-5% and, as established above, O(1)
+in sequence length.
+
+The MMQ share (~32%) is depth-prefill contamination — `-d N` has to fill N
+tokens before it can time decode, and that prefill shows up in the trace. Read
+the vec/tile/GEMV rows as decode, and treat MMQ as the cost of getting there.
+
 ### The A/B that settled it
 
 ```bash

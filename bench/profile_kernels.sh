@@ -10,6 +10,11 @@
 #   * kernel_trace.csv  — per-dispatch records (rocprofv3)
 #   * summary.txt       — top kernels by total duration, already aggregated
 #
+# NOTE: kernel tracing serialises dispatches, so the tok/s llama-bench reports
+# under the profiler is meaningless (it reads ~9 t/s against a real 41). Read
+# only the *relative* share of time per kernel; take absolute throughput from
+# bench.py.
+#
 # Usage:
 #   ./bench/profile_kernels.sh [MODEL.gguf]
 set -euo pipefail
@@ -53,7 +58,9 @@ from collections import defaultdict
 
 d = sys.argv[1]
 rows = []
-for path in glob.glob(os.path.join(d, "*.csv")):
+# rocprofv3 nests its output one level further (e.g. <dir>/hat-8/*.csv), so
+# this has to recurse rather than glob the top level.
+for path in glob.glob(os.path.join(d, "**", "*.csv"), recursive=True):
     with open(path, newline="") as f:
         for row in csv.DictReader(f):
             rows.append(row)
@@ -61,27 +68,32 @@ if not rows:
     print("no kernel records found", file=sys.stderr)
     raise SystemExit(1)
 
-# rocprofv3 names vary a little by version; pick whichever column holds the
-# kernel name and duration.
-def pick(row, *names):
-    for n in names:
-        if n in row and row[n] not in ("", None):
-            return row[n]
-    return None
-
+# rocprofv3 writes per-dispatch records rather than a duration column, so the
+# duration is End_Timestamp - Start_Timestamp (nanoseconds). Column names vary
+# a little between versions, so both shapes are handled.
 name_col = next((c for c in rows[0] if c.lower() in ("name", "kernel_name")), None)
-dur_col = next((c for c in rows[0] if "duration" in c.lower() and "ns" in c.lower()),
-               next((c for c in rows[0] if "duration" in c.lower()), None))
-if not name_col or not dur_col:
+dur_col = next((c for c in rows[0] if "duration" in c.lower()), None)
+end_col = next((c for c in rows[0] if c.lower() == "end_timestamp"), None)
+start_col = next((c for c in rows[0] if c.lower() == "start_timestamp"), None)
+
+if not name_col or not (dur_col or (start_col and end_col)):
     print(f"unexpected columns: {list(rows[0])}", file=sys.stderr)
     raise SystemExit(1)
 
 totals = defaultdict(float)
 counts = defaultdict(int)
+skipped = 0
 for r in rows:
     try:
-        dur = float(r[dur_col])
-    except (TypeError, ValueError):
+        if dur_col:
+            dur = float(r[dur_col])
+        else:
+            dur = float(r[end_col]) - float(r[start_col])
+    except (TypeError, ValueError, KeyError):
+        skipped += 1
+        continue
+    if dur < 0:
+        skipped += 1
         continue
     totals[r[name_col]] += dur
     counts[r[name_col]] += 1
@@ -94,12 +106,15 @@ print(f"\ntotal kernel time: {grand/1e6:.1f} ms across {len(rows)} dispatches")
 PY
 }
 
-# -p 512 -n 0 exercises prompt processing only; -p 0 -n 128 exercises decode
-# only. Both at batch 1, matching a single agent session.
+# -p 512 -n 0 exercises prompt processing only. Decode is measured *at depth*,
+# not at an empty context: at depth 0 the KV is empty, attention is a rounding
+# error, and the profile says nothing about the long-context cost we actually
+# care about. `-d` prefills to DEPTH once and then times the decode.
+DEPTH="${DEPTH:-32768}"
 if ! run_phase prefill -p 512 -n 0 "${COMMON[@]}" 2>&1 | tee "$OUT/prefill-summary.txt"; then
     echo "prefill phase failed" >&2
 fi
-if ! run_phase decode -p 0 -n 128 "${COMMON[@]}" 2>&1 | tee "$OUT/decode-summary.txt"; then
+if ! run_phase decode -p 0 -n 128 -d "$DEPTH" "${COMMON[@]}" 2>&1 | tee "$OUT/decode-summary.txt"; then
     echo "decode phase failed" >&2
 fi
 
