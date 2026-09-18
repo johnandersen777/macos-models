@@ -90,14 +90,27 @@ if [ -n "$KV_TYPE" ] && [ "$KV_TYPE" != "f16" ]; then
     ARGS+=(-ctk "$KV_TYPE" -ctv "$KV_TYPE")
 fi
 
-# Render the GGUF's embedded chat template (tools, thinking) rather than the
-# built-in one — required for agent use. This is what makes
-# /v1/chat/completions accept the standard OpenAI `tools` array.
+# Render the model's chat template (tools, thinking) rather than the built-in
+# one — required for agent use. This is what makes /v1/chat/completions accept
+# the standard OpenAI `tools` array.
 #
 # Deliberately NOT passing --no-agent, matching PrismML's own run scripts: it
 # gates the server's built-in agent tooling, and this server only ever binds
 # loopback, so there is nothing to gain by risking the tool-call path.
 ARGS+=(--jinja)
+
+# The model's own template rejects any reasoning_effort outside
+# {xhigh, medium, low} with a Jinja exception -- an HTTP 500 on every request.
+# Claude Code sends "high", so it cannot talk to the stock template at all.
+# We substitute a patched copy that maps unrecognised values onto xhigh
+# instead; regenerate it with scripts/make_chat_template.py.
+CHAT_TEMPLATE_FILE="${CHAT_TEMPLATE_FILE:-$REPO_DIR/config/bonsai-chat-template.jinja}"
+if [ -f "$CHAT_TEMPLATE_FILE" ]; then
+    ARGS+=(--chat-template-file "$CHAT_TEMPLATE_FILE")
+else
+    echo "warning: $CHAT_TEMPLATE_FILE missing; falling back to the embedded" >&2
+    echo "         template, which rejects reasoning_effort values like 'high'." >&2
+fi
 
 if [ "$THINKING" = "off" ]; then
     # 0 == "immediate end" for --reasoning-budget; the template kwarg makes it

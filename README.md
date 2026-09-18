@@ -176,6 +176,27 @@ enumerates the Raphael iGPU as a second device; the launcher pins
 **Decode is ~1 tok/s.** You are running on CPU. Confirm `-ngl 99` and check
 that the backend reports `ROCm0`, not just CPU.
 
+**Every request 500s with `Unexpected reasoning effort high`.** The model's
+own chat template accepts exactly `xhigh`, `medium` and `low` for
+`reasoning_effort` and raises a Jinja exception — surfacing as HTTP 500 — for
+anything else. Claude Code's vocabulary is `low/medium/high/max` and it sends
+`high` by default, so it cannot talk to the stock template at all.
+
+`config/bonsai-chat-template.jinja` is a patched copy that maps unrecognised
+values onto `xhigh` instead of rejecting them, and `scripts/run_llamacpp.sh`
+passes it via `--chat-template-file`. Regenerate it with
+`scripts/make_chat_template.py`; `tests/test_chat_template.py` guards against
+drift. If that file goes missing the launcher warns and falls back to the
+embedded (strict) template.
+
+Note this cannot be fixed in Switchyard's shipped normalizer.
+`ReasoningEffortNormalizer` encodes the *opposite* vocabulary — it treats
+`{low, medium, high, max}` as valid and rewrites `xhigh` → `high` to satisfy
+NVIDIA/Azure/Bedrock. Against Bonsai that would pass `high` straight through
+(still a 500) and rewrite the one value that works. A request processor for
+Bonsai would be the architecturally right home for it, but the template patch
+is what works today and also covers clients that bypass the gateway.
+
 **The model answers in `reasoning_content` and `content` is empty.** It spent
 the whole token budget thinking. Raise `max_tokens` or lower
 `REASONING_BUDGET` / `PI_THINKING`.

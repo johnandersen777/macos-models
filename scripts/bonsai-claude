@@ -27,6 +27,19 @@ export ANTHROPIC_DEFAULT_SONNET_MODEL="${ROUTE}"
 export ANTHROPIC_DEFAULT_HAIKU_MODEL="${ROUTE}"
 export CLAUDE_CODE_SUBAGENT_MODEL="${ROUTE}"
 export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY="1"
+
+# Bonsai's chat template accepts exactly three reasoning-effort values:
+#   xhigh (its default), medium, low
+# and raises a Jinja exception -- a hard HTTP 500 on every request -- for
+# anything else. Claude Code's own effort vocabulary is low/medium/high/max,
+# so its defaults ("high") fail outright. Pin it to a value the template
+# accepts. `medium` is the sensible agent default: `xhigh` makes the model
+# spend most of a turn's tokens thinking, and `low` is not really supported
+# (the model behaves as if it were xhigh).
+export CLAUDE_CODE_EFFORT_LEVEL="${CLAUDE_CODE_EFFORT_LEVEL:-medium}"
+# Do not let Claude Code decide the effort level on its own; it would pick
+# "high" or "max" and every request would 500.
+unset CLAUDE_CODE_ALWAYS_ENABLE_EFFORT 2>/dev/null || true
 # Claude Code assumes a 200k window for models it does not recognise. Our real
 # window is CTX_SIZE; keep auto-compact inside it (a little under, so a turn
 # never overruns the window mid-request).

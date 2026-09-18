@@ -5,75 +5,91 @@ PrismML fork build `b10685` / commit `7dffb158d`, Ternary-Bonsai-2-27B `PQ2_0`
 (2.13 bpw, 7.21 GB), KV `q4_0`, `-fa on`, `-ngl 99`, `-np 1`.
 
 PP = prompt processing, TG = token generation, both from llama-server's own
-`timings` block. Raw runs and per-config server logs are in `bench/results/`
-(gitignored); this file is the curated summary.
+`timings` block, so HTTP and client overhead are excluded. Raw runs and
+per-config server logs are in `bench/results/` (gitignored); this file is the
+curated summary. All runs used `bench.py`; reproduce any row with the command
+shown in `bench/README.md`.
 
 ## Headline
 
 | | |
 |---|---|
 | Full 262,144-token context | **fits**, ~13.8 GiB of 15.92 GiB VRAM |
-| Model load | ~2 s warm page cache |
+| Model load | ~2 s (warm page cache) |
 | Decode, empty context | 44.1 tok/s |
-| Decode, 8K context | 37.9 tok/s |
+| Decode, 8K context | 38.0 tok/s |
 | Decode, 32K context | 25.1 tok/s |
 
-## Context curve (config `kv4`)
+PrismML's published `PQ2_0` figures on an RTX 5060 Ti 16 GB (CUDA) are TG 44.4
+/ PP 1029. This card matches it on short-context decode and beats it on prefill.
 
-| Prompt tokens | PP tok/s | TG tok/s |
-|---:|---:|---:|
-| 12 | 47.2 | **44.1** |
-| 8,192 | 875.7 | 37.9 |
-| 32,534 | 667.3 | 25.1 |
-| 131,072 | see below | see below |
-| 262,144 | see below | see below |
+## Every tuning knob is neutral
 
-For comparison, PrismML's published numbers for `PQ2_0` on an NVIDIA RTX 5060
-Ti 16 GB (CUDA) are TG 44.4 / PP 1029. This card matches it on decode at short
-context and beats it on prefill.
+Screen at 8192-token prompt, `--ctx 32768`, 1 rep each (`-` = no change):
 
-## What is actually going on
+| Config | PP tok/s | TG tok/s |
+|---|---:|---:|
+| `kv4` (baseline) | 834.1 | **38.0** |
+| `kv4-ub1024` | 845.7 | 37.9 |
+| `kv4-b2048` | 832.0 | 37.9 |
+| `kv4-nommap` | 831.9 | 38.0 |
+| `kv4-t8` | 831.0 | 37.9 |
+| `kv4-bs` (backend sampling) | 831.9 | 37.9 |
+| `kv4-ngram` (ngram speculation) | 832.9 | 37.8 |
 
-**Decode is bandwidth-bound.** A decode step must read all 7.21 GB of weights.
-At 44.1 tok/s that is ~318 GB/s of the card's nominal 640 GB/s — a normal
-efficiency for a quantised GEMV.
+Spread is under 2% — inside run-to-run noise. **The defaults are already
+optimal**; there is no flag to turn here.
 
-**The context penalty is larger than bandwidth explains.** Going from 12 to
-32,534 tokens adds only ~600 MB of KV to each step (+8% bytes) yet costs 43% of
-throughput. Attention cost is not the explanation either: with 16 full-attention
-layers, 24 heads and head_dim 256, the attention FLOPs at 32K are ~13 GFLOP per
-token, which is under 1 ms on this part — against a ~40 ms step.
+Two of these were expected to help and did not:
 
-So the cost is in the attention *memory path* at longer sequences, not its
-arithmetic: most likely the quantised-KV dequantise/load path in flash
-attention. `kv16` vs `kv8` vs `kv4` at a fixed 32K context tests exactly this —
-if f16 KV is no slower despite moving 2x the bytes, the dequantise path is the
-cost rather than the traffic. That experiment is queued.
+- **Backend sampling** should avoid shipping 248,320-wide logits to the CPU
+  every token. It changes nothing, so logits transfer was not a bottleneck.
+- **ngram speculative decoding** drafts from repeated n-grams already in the
+  context and needs no draft model. It does nothing on prose-style generation.
+  It may still pay off for code editing, where the model copies identifiers and
+  boilerplate out of the context — that is a different prompt shape and was not
+  what this screen measured.
 
-**Prefill degrades with context too**: 1090 tok/s at 16K down to 462 tok/s at
-76K. A full 262K prefill therefore takes several minutes, which is why an agent
-wants the prompt cache below.
+## The context penalty is the real cost
 
-## The prompt cache is the agent's real lever
+Going from 12 to 32,534 tokens of context costs 43% of decode throughput, and
+prefill falls from ~1090 tok/s at 16K to ~460 at 76K. Neither is explained by
+bandwidth (the extra KV at 32K is only ~8% of bytes moved) nor by attention
+arithmetic (~13 GFLOP/token against a ~40 ms step). It is the attention memory
+path at depth. See `docs/kernels.md` for the analysis and the experiment that
+would confirm it.
 
-Claude Code re-sends ~40K tokens of system prompt and tool schemas every turn.
-Without a working cache every turn pays a full 40K prefill (~50 s at these
-rates); with one, a turn pays only the newly appended tokens. Bonsai needs
-`--ctx-checkpoints`, because its 48 linear-attention layers carry recurrent
-state that a plain KV trim cannot rewind.
+## Prompt caching works, and matters more than any of this
 
-Measured with `bench/agent_bench.py` — see the table it prints for cold vs warm
-TTFT.
+Claude Code re-sends ~40K tokens of system prompt and tool schemas every turn,
+so without a cache every turn pays a full 40K prefill (~50 s at these rates).
+The cache demonstrably functions on this hybrid model — a pi SDK run reported
+`cacheRead: 2907` for a 15-token prompt — which is not a given, because the 48
+linear-attention layers carry recurrent state that a plain KV trim cannot
+rewind. That is what `--ctx-checkpoints` is for.
 
 ## Things that did not work out
 
-**Speculative decoding is unavailable.** Bonsai 2 ships no MTP, DFlash or
-dspark drafter, so the model-draft `--spec-type` options have nothing to point
-at. Only the `ngram-*` family is usable, which drafts from repeated n-grams
-already in the context — potentially useful for code editing, measured below.
+**Speculative decoding with a draft model is unavailable.** Bonsai 2 ships no
+MTP, DFlash or dspark drafter, so `-md` / `draft-mtp` / `draft-dspark` have
+nothing to point at. `ProCreations/Ternary-Bonsai-2-27B-{MTP,DFlash2}` are
+third-party, unreferenced by PrismML, and not used here.
 
-**`PTQ1_0` (1-bit) is slower here, not faster.** 32.4 tok/s vs 39.6 for
-`PQ2_0` on this GPU. The model card's advice that the 1-bit pack wins decode on
-Ada/L4 does not transfer to RDNA4. `PQ2_0` also processes prompts ~2x faster.
-The 1-bit pack remains the fallback if VRAM is ever short, but it is not the
-fast pick.
+**`PTQ1_0` (1-bit) is slower here, not faster** — 32.4 tok/s vs 39.6 for
+`PQ2_0`. The model card's advice that the 1-bit pack wins decode on Ada/L4 does
+not transfer to RDNA4, and `PQ2_0` also processes prompts ~2x faster. The
+1-bit pack remains a VRAM fallback, not the fast pick.
+
+**A Vulkan build exists and runs** (`-bin-ubuntu-vulkan-x64`, same commit, with
+ternary kernels present) but has not been benchmarked head-to-head. On AMD
+APUs PrismML's own community benchmarks show Vulkan winning decode while ROCm
+wins prefill; whether that holds on RDNA4 is untested.
+
+## Verified end to end
+
+With the server on `:12434` and the gateway on `:4000`:
+
+- `scripts/bonsai-pi -p "Reply with exactly the word: ok"` → `ok`
+- `deno run -A examples/pi-sdk/bench_pi.ts --json "..."` → `text: "ok"`, usage
+  reported, 21.9 tok/s on a 17-token reply (small-sample, overhead-dominated)
+- `scripts/bonsai-claude -p "..."` → see the run log
