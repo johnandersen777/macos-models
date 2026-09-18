@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Optional standalone mode: run Switchyard as a long-lived server instead of
-# the in-process launcher used by scripts/run.sh.
+# the gateway that scripts/bonsai-pi and scripts/bonsai-claude start
+# themselves when one is not already running.
 #
 # Claude Code then points at Switchyard directly via env vars (see scripts/bonsai-claude).
 # Requires the Rust binary, which the uv tool install does NOT provide:
@@ -18,7 +19,7 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SWITCHYARD_CONFIG="${SWITCHYARD_CONFIG:-$REPO_DIR/config/routes.toml}"
 SWITCHYARD_PORT="${SWITCHYARD_PORT:-4000}"
-LLAMACPP_PORT="${LLAMACPP_PORT:-8080}"
+LLAMACPP_PORT="${LLAMACPP_PORT:-12434}"
 
 command -v switchyard-server >/dev/null || {
     echo "missing switchyard-server binary. Install with:" >&2

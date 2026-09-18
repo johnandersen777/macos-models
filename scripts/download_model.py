@@ -22,7 +22,7 @@ Packing choice is workload-dependent:
 Override with env vars, e.g.:
 
     MODEL_PATTERN=PTQ1_0 python3 scripts/download_model.py
-    MODEL_REPO=unsloth/Qwen3.8-27B-GGUF MODEL_PATTERN=UD-IQ2_XXS \\
+    MODEL_REPO=unsloth/Qwen3.8-27B-GGUF MODEL_PATTERN=UD-Q3_K_XL \\
         python3 scripts/download_model.py
 
 Add `--mmproj` to also fetch the vision tower (needed only for image input).

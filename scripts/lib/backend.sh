@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Hardware detection, binary resolution, and per-backend defaults.
-# Sourced by scripts/run_llamacpp.sh, scripts/run.sh, and scripts/lib/common.sh
-# (not executed standalone).
+# Sourced by scripts/run_llamacpp.sh and scripts/lib/common.sh (not executed
+# standalone).
 #
 #   BACKEND=auto|metal|rocm|vulkan|cpu   (env override; default: auto)
 #
