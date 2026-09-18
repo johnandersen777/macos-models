@@ -56,6 +56,23 @@ So the full-window configuration is not stuck at its slowest number after all:
 at q4_0's ~25 tok/s baseline at 32K depth, speculation is the difference
 between 25 and roughly 45 tok/s on edit-shaped turns.
 
+**Resolved: it does not pay in the shipped configuration.** Production runs
+reasoning ON, and at a 2500-token budget the model spends the entire budget
+thinking and emits no answer at all, so there is no copy-heavy output to draft
+against. Two independent runs agree:
+
+| workload | none | ngram-simple |
+|---|---:|---:|
+| copy-heavy edit, thinking **off** | 49.4 | **147.0** |
+| copy-heavy edit, thinking **on**, 2500 tok | 49.44 | 49.36 |
+
+Both arms of the reasoning-on run *failed* the new preconditions with
+`content was empty (budget likely spent thinking)` — a zero-content run is now
+an error, not a rate. Before those preconditions landed, this same run would
+have been recorded as two successful measurements. The setting stays on because
+it costs nothing measurable when it cannot help, but the 147 tok/s figure is a
+control, not a headline.
+
 **Two traps in measuring this.**
 
 First, the effect is invisible unless thinking is off. The initial run returned

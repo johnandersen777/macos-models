@@ -14,7 +14,7 @@ back with an identifier renamed -- output that is ~95% copied -- then compares
 token generation with and without speculation.
 
 Usage:
-    python3 bench/spec_bench.py --configs kv16 --runs none,ngram-mod,ngram-simple
+    python3 bench/spec_bench.py --config kv16 --runs none,ngram-mod,ngram-simple
 """
 
 from __future__ import annotations
@@ -126,7 +126,17 @@ SPEC_FLAGS = {
 # llama.cpp logs draft/accept counts per slot; the exact wording moves between
 # versions, so several spellings are tried and absence is reported rather than
 # guessed at.
+#
+# The first pattern is this fork's actual format, which the earlier patterns
+# missed entirely:
+#     draft acceptance = 0.83854 (  322 accepted /   384 generated), mean len = 41.25
+# That miss is why every previous run reported `drafts 0` and an "n/a"
+# acceptance rate -- the numbers were there in the log the whole time.
 DRAFT_PATTERNS = [
+    re.compile(
+        r"draft acceptance\s*=\s*([\d.]+)\s*\(\s*(\d+)\s+accepted\s*/\s*(\d+)\s+generated",
+        re.I,
+    ),
     re.compile(r"n_draft\s*=\s*(\d+).*?n_accept\s*=\s*(\d+)", re.I),
     re.compile(r"draft(?:_n)?\s*[=:]\s*(\d+).*?accept(?:ed)?(?:_n)?\s*[=:]\s*(\d+)", re.I),
 ]
@@ -152,19 +162,29 @@ class Result:
 
 
 def parse_draft_stats(log_path: Path) -> tuple[int, int]:
-    """Sum draft/accept counts across the server log, if it reports them."""
+    """Sum (drafted, accepted) across the server log, if it reports them.
+
+    Returns (generated_ratio_denominator, accepted) semantics: for the
+    acceptance-rate format the denominator is the drafted total.
+    """
     try:
         text = log_path.read_text(errors="replace")
     except OSError:
         return 0, 0
-    drafts = accepted = 0
     for pattern in DRAFT_PATTERNS:
-        d = sum(int(m.group(1)) for m in pattern.finditer(text))
-        a = sum(int(m.group(2)) for m in pattern.finditer(text))
-        if d or a:
-            drafts, accepted = d, a
-            break
-    return drafts, accepted
+        matches = list(pattern.finditer(text))
+        if not matches:
+            continue
+        groups = matches[0].groups()
+        if len(groups) == 3:
+            # (rate, accepted, generated) -- generated is the drafted total.
+            accepted = sum(int(m.group(2)) for m in matches)
+            generated = sum(int(m.group(3)) for m in matches)
+            return generated, accepted
+        accepted = sum(int(m.group(1)) for m in matches)
+        drafted = sum(int(m.group(2)) for m in matches)
+        return drafted, accepted
+    return 0, 0
 
 
 def main(argv: list[str] | None = None) -> int:

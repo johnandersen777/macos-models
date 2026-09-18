@@ -18,7 +18,7 @@ Measured on this box (AMD RX 9070 XT, 16 GB, ROCm 7.2.1):
 | Context | **262,144 tokens**, KV quantised to `q4_0` |
 | VRAM at full context | ~13.8 GiB of 15.9 GiB |
 | Decode | 44 tok/s empty context, 38 at 8K, 25 at 32K |
-| Decode, copy-heavy edit | **147 tok/s** — ngram speculation, on by default |
+| Decode, copy-heavy edit | 147 tok/s with ngram speculation — **thinking off only**; ~49 in the shipped reasoning-on config |
 | Prefill | ~880 tok/s at 8K, ~450 at 76K |
 
 Decode falls off as the context fills, and prefill falls off faster still — so
@@ -178,20 +178,35 @@ rationale live in [bench/RESULTS.md](bench/RESULTS.md).
 counts but no timing — see [examples/pi-sdk/](examples/pi-sdk/), which follows
 pi's own `packages/coding-agent/examples/sdk`.
 
-### Speculative decoding is on by default, and it is free
+### Speculative decoding: on by default, but it does **not** pay with reasoning on
 
 Bonsai 2 ships no draft model, so the usual speculative paths have nothing to
 point at — but `--spec-type ngram-simple` needs none: it drafts by matching a
-repeated n-gram against the context, which is exactly what a coding agent's
-turns look like. On a copy-heavy edit (rename a class through a module and
-return the file) it measured **147 tok/s against 49 without**, and on prose it
-measured 37.8 against 38.0 — i.e. nothing. Free where it does not apply, ~3x
-where it does, so it is the default.
+repeated n-gram against the context.
 
-One caveat worth knowing before you tune anything: **the gain needs thinking
-off**. Turn `--thinking` up and the model emits reasoning prose instead of
-copied code, which is the case where drafting cannot help. The first attempt to
-measure this returned empty content on every variant for exactly that reason.
+Measured on a copy-heavy edit (rename a class through a module and return the
+file), it is a large win **with thinking off**: 147 tok/s against 49, and on
+prose 37.8 against 38.0 — free where it does not apply.
+
+**In the shipped configuration, however, it does nothing.** Production runs
+with reasoning ON, and at a 2500-token budget the model spends the *entire*
+budget thinking and never emits an answer at all — so there is no copy-heavy
+output for the drafter to match against. Two independent runs agree:
+
+| measurement | none | ngram-simple |
+|---|---:|---:|
+| copy-heavy edit, thinking **off** | 49.4 | **147.0** |
+| copy-heavy edit, thinking **on** (2500 tok) | 49.44 | 49.36 |
+
+The second row is the one that reflects what ships. The setting is left on
+because it costs nothing measurable when it cannot help, but **do not expect a
+speedup from it in normal use** — and its benefit would only appear if the
+thinking budget were small enough to leave a real answer to draft.
+
+This is worth flagging as a process lesson too: the 147 tok/s figure was
+measured in a configuration the repo does not ship, and stood in the README as
+the headline rate until the preconditions added in `fbb6410` made a
+zero-content run fail loudly instead of reporting a plausible-looking number.
 
 ### Thinking is the setting that matters
 
