@@ -131,16 +131,33 @@ Not to be attempted until `./bench/profile_kernels.sh` confirms where the
 decode time actually sits — the first hypothesis here was confident, elegant,
 and wrong, which is the argument for profiling before editing.
 
-If the profiler puts the time in the q4_0 K/V load path, the change is to
-widen those loads in the vec flash-attention kernel:
+The obvious change — widen the two 16-bit loads to one 32-bit load at
+`fattn-common.cuh:166` — **is not safe, and the existing code is not sloppy**:
 
-1. `fattn-common.cuh:166` — make the K copy `sizeof(int)`-wide instead of
-   `nb_per_cpy = 2`, and load `K_q4_0[ib].d` (`:173`) as part of the same
-   transaction rather than a separate half load.
-2. `fattn-common.cuh:409-418` — widen `dequantize_V_q4_0<half, 4>`'s loads
-   (two 16-bit per four values today) to 32-bit where alignment permits.
-3. Re-check `nthreads_KQ` (`fattn-vec.cuh:76-77`) afterwards; fewer, wider
-   loads per thread changes the right thread count.
+```c
+typedef struct { ggml_half d; uint8_t qs[QK4_0 / 2]; } block_q4_0;   // 2 + 16 bytes
+```
+
+`d` is 2 bytes, so `qs` begins at offset 2 and is only **2-byte aligned**.
+`ggml_cuda_memcpy_1<sizeof(int), 2>` exists precisely because a `sizeof(int)`
+load at that address would be misaligned. Any patch has to respect that:
+
+1. Either build the 32-bit word from two 16-bit loads *without* the generic
+   memcpy helper (so the compiler can schedule them as one wide access where
+   the layout allows, e.g. when `k_KQ % 2 == 0` picks an aligned half), and
+   handle the odd half separately;
+2. Or restructure the K loop so each thread reads an aligned pair of `qs`
+   words — `qs` is 16 bytes, so a thread reading `qs[0..3]` and `qs[4..7]`
+   together hits offset 2 and 6, both still 2-mod-4. Getting 4-byte alignment
+   requires reading from a 4-byte-aligned base, which the block layout does not
+   offer;
+3. And `K_q4_0[ib].d` (`fattn-common.cuh:173`) is a separate scalar half load
+   that could be folded into whatever wider access is chosen.
+
+This is a layout constraint, not a missed optimisation, and it is the main
+reason this is a real project rather than a one-line change. Measure before
+and after; a misaligned 32-bit load on RDNA can be *slower* than two 16-bit
+ones, so "wider" is not automatically "faster" here.
 
 The GQA grouping described below is still a genuine 6x in the code and may
 become worth doing *after* the load width is fixed — fixing a 6x amplification
