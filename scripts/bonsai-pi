@@ -25,7 +25,15 @@ ensure_llamacpp
 ensure_switchyard
 ensure_pi_gateway
 
-echo "pi -> switchyard ($ROUTE) at :$SWITCHYARD_PORT -> llama.cpp :$LLAMACPP_PORT" >&2
+# The model implements exactly three effort levels: xhigh (its default),
+# medium and low. Anything else -- including pi's "off" and "minimal" -- is
+# coerced to xhigh, so "off" does not switch thinking off, it makes it
+# maximally expensive. Medium is the fastest setting that still reasons:
+# measured 244 output tokens / 6.4 s against 596 / 14.9 s for the coerced
+# default, on the same prompt.
+THINKING="${PI_THINKING:-medium}"
+
+echo "pi -> switchyard ($ROUTE) at :$SWITCHYARD_PORT -> llama.cpp :$LLAMACPP_PORT (thinking=$THINKING)" >&2
 exec env PI_OFFLINE=1 \
     deno run -A npm:@earendil-works/pi-coding-agent \
-    --provider switchyard --model "$ROUTE" "$@"
+    --provider switchyard --model "$ROUTE" --thinking "$THINKING" "$@"

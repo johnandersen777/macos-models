@@ -155,10 +155,32 @@ rationale live in [bench/RESULTS.md](bench/RESULTS.md).
 
 ## pi
 
-`scripts/bonsai-pi` runs the agent as a CLI. To embed it — and to time it,
-since the SDK reports token counts but no timing — see
-[examples/pi-sdk/](examples/pi-sdk/), which follows pi's own
-`packages/coding-agent/examples/sdk`.
+`scripts/bonsai-pi` runs the agent as a CLI, defaulting to
+`--thinking medium`. To embed it — and to time it, since the SDK reports token
+counts but no timing — see [examples/pi-sdk/](examples/pi-sdk/), which follows
+pi's own `packages/coding-agent/examples/sdk`.
+
+### Thinking is the setting that matters
+
+Bonsai implements exactly three effort levels — `xhigh` (its default),
+`medium`, `low` — and my [patched template](#the-one-thing-that-will-waste-your-afternoon)
+coerces everything else, including pi's `off` and `minimal`, to `xhigh`. So
+`--thinking off` does not make the model stop thinking; it makes thinking as
+expensive as possible.
+
+Measured on the same coding prompt through pi:
+
+| `--thinking` | output tokens | wall time | TTFT |
+|---|---:|---:|---:|
+| `medium` | 244 | **6.4 s** | 2.9 s |
+| `off` (coerced to xhigh) | 596 | 14.9 s | 11.4 s |
+
+On a ~38 tok/s card, thinking is most of a turn, so this outperforms every
+engine tuning knob combined — all of which measured neutral (see
+[bench/RESULTS.md](bench/RESULTS.md)).
+
+`--reasoning-budget` on the server has no effect on this build; use the effort
+level instead.
 
 ## Troubleshooting
 
