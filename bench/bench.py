@@ -223,6 +223,21 @@ def measure_point(
     return point
 
 
+def append_partial(path: Path, point: Measurement) -> bool:
+    """Append one measurement to the crash-safety JSONL. Never raises.
+
+    Returns True if it was written. A failure here must not take down a
+    measurement in progress -- the file is a safety net, not the result.
+    """
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as handle:
+            handle.write(json.dumps(point.as_dict()) + "\n")
+        return True
+    except OSError:
+        return False
+
+
 def run_config(
     config_name: str,
     flags: list[str],
@@ -287,6 +302,15 @@ def run_config(
     )
 
     started = time.monotonic()
+    # Append each measurement to a per-run JSONL as it completes. Results used
+    # to be written only at the very end, so an interrupted run lost everything
+    # -- which happened twice, once at ~90% of a long sweep. A run that is
+    # killed now still leaves whatever it had measured.
+    partial_path = RESULTS_DIR / f"partial-{config_name}-ctx{ctx}.jsonl"
+
+    def record(point: Measurement) -> None:
+        append_partial(partial_path, point)
+
     try:
         for size in prompt_sizes:
             elapsed = time.monotonic() - started
@@ -305,6 +329,7 @@ def run_config(
                     ),
                 )
                 result.measurements.append(point)
+                record(point)
                 print(
                     f"    prompt~{size:>7}  SKIPPED (~{estimate:.0f}s; "
                     f"--allow-slow to run)",
@@ -314,6 +339,7 @@ def run_config(
 
             point = measure_point(client, config_name, ctx, size, n_predict, reps)
             result.measurements.append(point)
+            record(point)
             if point.ok:
                 print(
                     f"    prompt~{size:>7} (actual {point.actual_prompt_tokens:>7})  "

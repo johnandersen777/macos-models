@@ -289,6 +289,44 @@ class TestRepStatistics:
         assert summarize([])["n"] == 0
 
 
+class TestPartialResults:
+    """A killed run must leave what it had. Results used to be written only at
+    the very end, so an interrupted sweep lost everything -- twice, once at
+    ~90% of a long run."""
+
+    def test_appends_one_json_line_per_measurement(self, tmp_path: Path) -> None:
+        path = tmp_path / "partial.jsonl"
+        for tokens in (0, 8192):
+            ok = bench_mod.append_partial(
+                path,
+                bench_mod.Measurement(
+                    config="kv4", ctx=32768, target_prompt_tokens=tokens,
+                    actual_prompt_tokens=tokens, tg_tokens_per_second=40.0,
+                ),
+            )
+            assert ok
+        lines = [json.loads(line) for line in path.read_text().splitlines()]
+        assert len(lines) == 2
+        assert [line["target_prompt_tokens"] for line in lines] == [0, 8192]
+
+    def test_creates_the_directory_if_missing(self, tmp_path: Path) -> None:
+        path = tmp_path / "nested" / "partial.jsonl"
+        assert bench_mod.append_partial(
+            path, bench_mod.Measurement(config="kv4", ctx=1, target_prompt_tokens=0)
+        )
+        assert path.exists()
+
+    def test_a_bad_path_returns_false_instead_of_raising(self, tmp_path: Path) -> None:
+        # The safety net must never take down a measurement in progress.
+        unwritable = tmp_path / "afile"
+        unwritable.write_text("not a directory")
+        ok = bench_mod.append_partial(
+            unwritable / "nested.jsonl",
+            bench_mod.Measurement(config="kv4", ctx=1, target_prompt_tokens=0),
+        )
+        assert ok is False
+
+
 class TestArgParsing:
     def test_parse_int_list(self) -> None:
         assert bench_mod.parse_int_list("0,8192, 262144") == [0, 8192, 262144]
