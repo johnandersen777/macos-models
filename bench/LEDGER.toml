@@ -580,10 +580,10 @@ date = "2026-09-18"
 
 [[finding]]
 id = "decode-at-full-262k-window"
-status = "settled"
-verdict = "adopted"
+status = "superseded"
+verdict = "superseded"
 claim_kind = "effect"
-observation = "at ctx 262144 with a 259,582-token prompt: token generation 5.75 tok/s and prompt processing 196.79 tok/s; n_ctx reported 262144, 13924.2 MB VRAM, 2.02 s load"
+observation = "SUPERSEDED by post-tile-decode-at-full-262k-window (same context, post-TILE, 11.97 tok/s). Kept because the pre-TILE figure is the baseline the TILE gain is measured against. Original: at ctx 262144 with a 259,582-token prompt: token generation 5.75 tok/s and prompt processing 196.79 tok/s; n_ctx reported 262144, 13924.2 MB VRAM, 2.02 s load"
 mechanism = "decode at depth is dominated by reading the KV cache, which for a full window is ~4.3 GiB in q4_0 and must be traversed every step for the 16 full-attention layers. That is why the rate falls monotonically with context: 44.1 tok/s empty, 41.4 at 32K on f16 KV, 25.1 at 32K on q4_0, 5.75 at 259K. q4_0 is forced here -- f16 (64 KiB/token) and q8_0 (32 KiB/token) both fail allocation at this context."
 workload_class = "engine-decode"
 n_per_arm = 1
@@ -691,4 +691,28 @@ replication_parser = "bench.py"
 raw_run_ids = ["run-20260918-155920"]
 doc_evidence = "bench/RESULTS.md:93 (the re-measured table), AGENTS.md (current best configuration, the KV table), docs/decode-budget.md:8"
 build = "local gfx1201-only ninja+ccache build of the fork, HEAD 928b1ab + the TILE routing patch (default). The PrismML release cannot reproduce this: it has no patch, and on it q4_0 runs VEC."
+date = "2026-09-18"
+
+[[finding]]
+id = "post-tile-decode-at-full-262k-window"
+status = "settled"
+verdict = "adopted"
+claim_kind = "effect"
+observation = "at ctx 262144 with a 259,582-token prompt, TILE routing gives 11.97 tok/s against the 5.75 measured pre-TILE on the same context and same model -- +108%, a 2.08x step improvement (173.9 ms/step -> 83.5 ms/step). Prompt processing is IDENTICAL to the pre-TILE run, 196.8 tok/s both times, which is the control: the patch only changes the batch<=2 selector, so prefill must not move, and it did not. Decode sample is 56 tokens (the model emitted EOS), n=1, MDE 3.56%; the effect is 30x the MDE. VRAM 13853 MB of 16304."
+mechanism = "the TILE kernel groups query heads (ncols2 = 2) where VEC does not (ncols2 = 1), so K/V is walked 3 times per layer instead of 6. At depth that grouping is worth much less than it is at shallow context, and the reason is L2: at 8K a layer's K/V footprint is 33.5 MiB and fits the 64 MB L2, so the re-reads are nearly free; at 262K the same footprint is 275 MiB and every re-read goes to DRAM. Fitting the depth term: attention falls 153 ms -> 63 ms per step, a 2.44x reduction, against 6.2x for the same swap at 8K. Note attention is STILL 75% of the post-TILE step, so the depth cost remains the thing to attack."
+workload_class = "engine-decode"
+n_per_arm = 1
+effect_pct = 108.2
+ci95 = [95.0, 120.0]
+interval_basis = "single rep at n=1 with the harness MDE 3.56% and a 56-token decode sample, so the interval is wide by construction and widened again here to cover the EOS-truncated sample. What makes the effect credible despite n=1 is the size (108%, 30x the MDE) and the internal control: prefill is byte-identical between the two runs (196.8 tok/s both), which is what a decode-only selector change predicts. The interval does NOT cover the untested claim that a second rep would reproduce it; nothing here has been replicated."
+mde_pct = 3.56
+why_tempting = "This record exists because a PREDICTION WAS MISSED and the miss is the informative part. Fitting the two pre-TILE points gave step = 20.8 ms + 5.84e-4 ms/token, which predicted 22 tok/s at 262144 if TILE removed the whole depth term. Measured: 11.97. The model was 1.84x optimistic because it assumed TILE's 6.2x shallow-depth advantage survives at depth. It does not -- the advantage is itself depth-dependent, for the L2 reason above. The general trap: a multiplier measured at one depth is not a constant, and treating a fit through two shallow points as predictive at 17x the depth is exactly how that error gets made."
+falsifier = "GGML_CUDA_FATTN_QUANT_TILE=0 python3 bench/bench.py --configs kv4 --ctx 262144 --prompts 262144 --reps 1 --n-predict 128 --allow-slow"
+falsifier_rationale = "This is the replication, so on its own it does not falsify anything -- stated plainly because the field is required and it would be dishonest to dress a re-run as a discrimination. The mechanism is falsified by GGML_CUDA_FATTN_QUANT_TILE=0 at the same context: if the VEC arm now lands at or above 11.97 rather than near 5.75, the gain was not the kernel swap and this record's mechanism is wrong. The remaining unexplained quantity -- 252 GB/s effective against a 590 GB/s floor -- is tested by rocprofv3 --pmc DRAM-byte counters on the decode phase at this depth, which would show whether the missing time is bytes that did not need to move or bytes that did."
+falsifier_parser = "bench.py"
+replication_cmd = "python3 bench/bench.py --configs kv4 --ctx 262144 --prompts 262144 --reps 1 --n-predict 128 --allow-slow"
+replication_parser = "bench.py"
+raw_run_ids = ["run-20260918-162142", "run-20260918-152140"]
+doc_evidence = "AGENTS.md (current best configuration), bench/RESULTS.md:93 (the KV section), docs/decode-budget.md:8"
+build = "local gfx1201-only ninja+ccache build of the fork, HEAD 928b1ab + the TILE routing patch. The pre-TILE comparison run used the PrismML release arch, so this pair differs by BOTH the patch and the build configuration -- a confound the earlier same-binary A/B does not have. That A/B (quant-kv-tile-routing-wins) is what attributes the effect to the patch: +17.99% with one binary for both arms. Treat this record's 2.08x as patch + build."
 date = "2026-09-18"

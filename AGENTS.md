@@ -64,12 +64,21 @@ empty context. A 500-token answer takes ~87 seconds. The decode figure is a
 single 56-token sample (the model emitted EOS), so treat the exact number as
 soft, but every neighbouring measurement agrees on the order of magnitude.
 
-**This 5.75 predates the TILE routing change and is therefore a floor, not the
-current figure.** Attention was 59.2% of a q4_0 decode step at 32K and grows
-with depth, and TILE cut attention 6.2x — so the 262K number should have moved
-substantially and has not been re-measured. Until it is, quote 5.75 only with
-that caveat, or re-measure. (`decode-at-full-262k-window` is not superseded:
-nothing has contradicted it, the configuration under it simply changed.)
+**Re-measured post-TILE: 11.97 tok/s** (`post-tile-decode-at-full-262k-window`),
+so 5.75 is superseded. TILE doubled full-window decode — but by less than it
+did at shallow depth, and by less than predicted:
+
+| | pre-TILE | post-TILE | ratio |
+|---|---:|---:|---:|
+| step time | 173.9 ms | 83.5 ms | 2.08x |
+| attention term | ~153 ms | ~63 ms | **2.44x** |
+| at 8K depth, same swap | | | 6.2x |
+
+The shrinking advantage is the L2 story: at 8K the re-reads hit L2 and grouping
+is nearly free; at 262K each layer's K/V is 275 MiB against a 64 MB L2, so the
+re-reads go to DRAM and the grouping pays real bytes. **Effective bandwidth is
+still only 252 GB/s — 43% of the measured 590 GB/s floor** — so there is a
+further ~2.3x sitting in the depth path, unexplained.
 
 Two consequences that dominate everything else:
 
