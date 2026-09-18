@@ -1,0 +1,525 @@
+# bench/LEDGER.toml — what is already known, so a fresh agent does not re-derive it.
+#
+# This is a TRANSCRIPTION of measurements already run and documented (raw runs in
+# bench/results/, prose in bench/RESULTS.md, docs/kernels.md, bench/README.md, and
+# the git history). Nothing here was measured for the ledger. bench/results/ is
+# gitignored (.gitignore:19), so raw_run_ids may not resolve on a fresh clone —
+# tests/test_ledger.py downgrades that one check to a skip and says so.
+#
+# Field contract (enforced by tests/test_ledger.py):
+#   status   settled | provisional | open | superseded | rejected  — how good the evidence is
+#   verdict  adopted | rejected | pending | superseded            — what we decided to do
+#   settled  requires raw_run_ids, n_per_arm, effect_pct, ci95, interval_basis, mde_pct,
+#            claim_kind, and |effect_pct| >= mde_pct (claim_kind = "effect").
+#            claim_kind = "equivalence" inverts that: the bound IS the result.
+#   falsifier      a COMMAND, alone, that manipulates the MECHANISM. Re-running the same
+#                  A/B replicates; it does not falsify. Kept distinct from replication_cmd,
+#                  and checked against the real argument parser named in falsifier_parser.
+#   falsifier_rationale  why that command discriminates the mechanism, and what would
+#                  overturn the record.
+#   why_tempting   the plausible reasoning that made the wrong belief attractive. This
+#                  is the field that saves the next agent the most time.
+#   <x>_parser     which argument parser the command must still parse against:
+#                  bench.py | spec_bench.py | agent_bench.py | reasoning_bench.py
+#                  compare_bins.sh | profile_kernels.sh | llama-server | rocprofv3 | shell | none
+#
+# Commands were checked for syntax against the real parsers on 2026-09-18. Where a
+# falsifier is a procedure rather than one invocation (parser "shell" or
+# "rocprofv3"), only its structure is checked; the gap is stated in the test header.
+
+schema_version = 1
+
+# ---------------------------------------------------------------------------
+# KV cache — the single biggest engine lever.
+# ---------------------------------------------------------------------------
+
+[[finding]]
+id = "kv-cache-type-f16-fastest"
+status = "settled"
+verdict = "adopted"
+claim_kind = "effect"
+observation = "at a 32,534-token prompt, ctx 32768: f16 41.41 / q8_0 34.38 / q4_0 25.13 tok/s — f16 is +64.8% over q4_0 while moving ~3.5x the KV bytes"
+mechanism = "batch-1 decode with quantised K/V selects flash_attn_ext_vec (fattn.cu:527-531), whose q4_0 path costs more per byte than the bytes it saves: ggml_cuda_memcpy_1<sizeof(int), 2> (fattn-common.cuh:166) compiles to two 16-bit loads instead of one 32-bit load, plus a separate scalar half load for K_q4_0[ib].d (fattn-common.cuh:173), and dequantize_V_q4_0 (fattn-common.cuh:409-418) does two 16-bit loads per four values. f16 takes wide half2 loads instead (vec_dot_fattn_vec_KQ_f16). The limiter is per-byte cost in the quantised path, not bytes of traffic."
+workload_class = "engine-decode"
+n_per_arm = 1
+effect_pct = 64.8
+ci95 = [61.2, 68.4]
+interval_basis = "point effect widened by the harness minimum detectable effect at reps=1 (3.6%, plan defect 3: within-arm CV ~0.9%). These runs persisted only the median (bench.py:191-193 at the time), so no per-rep spread exists to build a real CI from. The q4_0 arm was measured twice independently and agreed to 0.08% (25.11 in run-20260918-125026 vs 25.13 in run-20260918-132955), which is why the effect is trusted despite n=1."
+mde_pct = 3.6
+why_tempting = "Smaller cache = fewer bytes = faster. The byte counts say q4_0 must win: f16 KV is 64 KiB/token against q4_0's ~4.5 KiB/token, and at 32K that is 2.0 GB vs 0.15 GB of KV to stream per step. Every generic 'KV quantisation' writeup says the same thing, and the VRAM column in RESULTS.md (10291 vs 8977 MB) makes the trade look like a pure cost. The direction is the opposite of the byte arithmetic."
+falsifier = """rocprofv3 --kernel-trace --output-format csv -d /tmp/kv-f16 -- <llama-bench> -m models/Ternary-Bonsai-2-27B-PQ2_0.gguf -ngl 99 -fa on -ctk f16 -ctv f16 -p 0 -n 128 -d 32768 ; then the same with -ctk q4_0 -ctv q4_0 and compare which FA kernel appears"""
+falsifier_rationale = "Mechanism check, not a re-run: if the two arms select DIFFERENT flash-attention kernels (f16 falling through to flash_attn_tile via fattn.cu:519-533, :376-389, q4_0 staying on VEC), the 65% is kernel selection and this record's mechanism is wrong. Tracked as its own open record: which-fa-kernel-each-kv-type-runs."
+falsifier_parser = "shell"
+replication_cmd = "python3 bench/bench.py --configs kv16,kv8,kv4 --ctx 32768 --prompts 32768 --reps 3"
+replication_parser = "bench.py"
+raw_run_ids = ["run-20260918-132955", "run-20260918-133054", "run-20260918-125026"]
+doc_evidence = "bench/RESULTS.md:76 (KV table), docs/kernels.md:222 (kernel shares), docs/kernels.md:253 (the A/B)"
+build = "llama-prism-b10685-7dffb15 (PrismML ROCm release, fat multi-arch); models/Ternary-Bonsai-2-27B-PQ2_0.gguf"
+date = "2026-09-18"
+
+[[finding]]
+id = "kv-type-context-aware-default"
+status = "settled"
+verdict = "adopted"
+claim_kind = "effect"
+observation = "q4_0 KV loads at ctx 262144 (14121.1 MB) where f16 cannot; f16 loads at ctx 65536 (12059.7 MB) and is +64.8% decode there — so the type must be chosen from CTX_SIZE"
+mechanism = "KV bytes scale linearly with context. f16 is 64 KiB/token = 16 GiB at 262144, more than the 15.92 GiB card; q4_0 at 262144 leaves ~1.8 GiB headroom. The policy is 'widest type that fits', implemented by resolve_kv_type in scripts/lib/backend.sh (f16 <= 65536, q8_0 <= 131072, q4_0 above)."
+workload_class = "engine-load"
+n_per_arm = 1
+effect_pct = 64.8
+ci95 = [61.2, 68.4]
+interval_basis = "same effect and same basis as kv-cache-type-f16-fastest: the policy's value at 32K is exactly the f16-vs-q4_0 gap, and the load/no-load observations are single binary fit checks."
+mde_pct = 3.6
+why_tempting = "One config that always works is simpler than a context-dependent default, and 262144 is the shipped CTX_SIZE, so 'just use q4_0' looks like the safe uniform choice. It silently costs 35% of decode on every short session — the case a coding agent is in most of the time."
+falsifier = "python3 bench/bench.py --configs kv16,kv16-small --ctx 131072 --prompts 32768 --fit-only --allow-slow --reps 1"
+falsifier_rationale = "Mechanism check: the threshold is a VRAM-budget claim (~64 KiB/token of KV plus weights), so raising -b/-ub or using a smaller weight pack should move the boundary. If f16 loads at 131072 with a small batch, the <=64K threshold is too conservative and this record's numbers are wrong."
+falsifier_parser = "bench.py"
+replication_cmd = "python3 bench/bench.py --configs kv16,kv8,kv4 --ctx 262144 --prompts 0,32768,131072,262144 --allow-slow --reps 1"
+replication_parser = "bench.py"
+raw_run_ids = ["run-20260918-132955", "run-20260918-125026", "run-20260918-140003", "run-20260918-124643"]
+doc_evidence = "bench/RESULTS.md:76 (fit table), README.md:131 (KV_TYPE auto)"
+build = "llama-prism-b10685-7dffb15 (PrismML ROCm release, fat multi-arch); models/Ternary-Bonsai-2-27B-PQ2_0.gguf"
+date = "2026-09-18"
+
+# ---------------------------------------------------------------------------
+# Everything else about the engine is neutral.
+# ---------------------------------------------------------------------------
+
+[[finding]]
+id = "engine-flag-defaults-neutral"
+status = "settled"
+verdict = "rejected"
+claim_kind = "equivalence"
+observation = "we rule out any effect > 3.6% from -b, -ub, -t, --no-mmap or backend sampling on class engine-decode at an 8192-token prompt / ctx 32768: seven configs spanned TG 37.78-38.00 tok/s (0.6%) and PP 831.0-845.7 tok/s (1.8%)"
+mechanism = "none of these flags changes the number of weight bytes read per decode step. The step is weight-bandwidth bound and already reaches ~318 GB/s of the card's 640 GB/s, so scheduling, batch shape and CPU-side sampling are all off the critical path. Backend sampling in particular removes a 248,320-wide logits transfer per token and moves nothing, so logits transfer was never the bottleneck."
+workload_class = "engine-decode"
+n_per_arm = 1
+effect_pct = 0.6
+ci95 = [-3.6, 3.6]
+interval_basis = "equivalence bound, not a confidence interval: +/- the harness MDE at reps=1 (3.6%). The honest phrasing is the bound ('we rule out >3.6%'), never 'the defaults are optimal', which is unfalsifiable."
+mde_pct = 3.6
+why_tempting = "Each of these has a plausible mechanism and looks free. Backend sampling should avoid shipping 248,320-wide logits to the CPU every token. --no-mmap should remove page-fault overhead. -t 8 should add decode threads. -b/-ub should relieve prompt-buffer pressure. A screen that reports 37.9 against 38.0 for all of them invites 'something must be slightly wrong with my measurement' rather than 'this lever does not exist'."
+falsifier = "python3 bench/bench.py --configs kv16,kv16-small --ctx 65536 --prompts 32768 --reps 3"
+falsifier_rationale = "Mechanism check: the batch flags act on the prompt-processing buffer, which only binds near the full window, so if -b 512 changes PP materially at 65536 while decode stays flat, the neutrality is specific to decode and this record overclaims. A decode-side refutation would be a kernel that disappears under rocprofv3 without TG moving, which is the opposite of what a 'the flag did nothing' result should look like."
+falsifier_parser = "bench.py"
+replication_cmd = "python3 bench/bench.py --configs kv4,kv4-ub1024,kv4-b2048,kv4-nommap,kv4-t8,kv4-bs --ctx 32768 --prompts 8192 --reps 3"
+replication_parser = "bench.py"
+raw_run_ids = ["run-20260918-130333", "run-20260918-130429"]
+doc_evidence = "bench/RESULTS.md:139 (the screen table)"
+build = "llama-prism-b10685-7dffb15 (PrismML ROCm release, fat multi-arch); models/Ternary-Bonsai-2-27B-PQ2_0.gguf"
+date = "2026-09-18"
+
+[[finding]]
+id = "context-slope-is-attention-at-depth"
+status = "settled"
+verdict = "adopted"
+claim_kind = "effect"
+observation = "12 -> 32,534 tokens of context costs 43.1% of decode (44.10 -> 25.11 tok/s, q4_0 KV); a kernel trace puts attention at ~6% of decode time at depth 0 and ~44% at depth 32K"
+mechanism = "the attention term grows with depth while the weight GEMV stays constant (~70% -> ~9% of a step that got longer). The growth lands on the quantised vec/tile attention path, not on arithmetic: ~13 GFLOP/token against a ~40 ms step, and the extra KV is only ~8% of bytes moved."
+workload_class = "engine-decode"
+n_per_arm = 1
+effect_pct = -43.1
+ci95 = [-46.7, -39.5]
+interval_basis = "point effect widened by the harness MDE at reps=1 (3.6%); raw runs persisted medians only."
+mde_pct = 3.6
+why_tempting = "Both obvious explanations say the slope should be small: the extra KV at 32K is only ~8% more bytes, and attention FLOPs are trivial against a 40 ms step. That leads to either 'bandwidth' (wrong: f16 moves 3.5x the KV bytes and is faster) or 'it is just arithmetic, nothing to do' (wrong: it is the memory path), when the correct reading is that ~44% of decode at depth is in attention kernels and that is the thing to attack."
+falsifier = "python3 bench/bench.py --configs kv16 --ctx 131072 --prompts 32768,131072 --reps 2 --allow-slow"
+falsifier_rationale = "Mechanism check: if the cost is a depth-proportional attention term it must keep growing past 32K; if the curve flattens between 32K and 131K, the growth is not attention-with-depth and this record is wrong. Direct attribution is ./bench/profile_kernels.sh with DEPTH set (profile_kernels.sh:113)."
+falsifier_parser = "bench.py"
+replication_cmd = "python3 bench/bench.py --configs kv4 --ctx 262144 --prompts 0,8192,32768,131072 --allow-slow --reps 1"
+replication_parser = "bench.py"
+raw_run_ids = ["run-20260918-125026", "run-20260918-132955"]
+doc_evidence = "bench/RESULTS.md:167 (context penalty), docs/kernels.md:222 (profiled shares)"
+build = "llama-prism-b10685-7dffb15 (PrismML ROCm release, fat multi-arch); models/Ternary-Bonsai-2-27B-PQ2_0.gguf"
+date = "2026-09-18"
+
+[[finding]]
+id = "roofline-half-of-peak"
+status = "settled"
+verdict = "adopted"
+claim_kind = "effect"
+observation = "44.10 tok/s at 7.21 GB of weights = ~318 GB/s effective, ~50% of the card's 640 GB/s nominal peak; at 32K depth the same config reaches only ~196 GB/s"
+mechanism = "decode reads every weight per token, so tok/s is bounded by (bytes / bandwidth). ~318 GB/s is normal efficiency for a quantised GEMV (~590 GB/s measured coalesced read, 92% of nominal), so short-context decode is not the anomaly and flag tuning is bounded by <2x. The only lever that beats the weight-bandwidth floor is reading the weights once for several tokens — speculative decoding."
+workload_class = "engine-decode"
+n_per_arm = 1
+effect_pct = 49.7
+ci95 = [46.1, 53.3]
+interval_basis = "point ratio widened by the harness MDE at reps=1 (3.6%); the numerator is a single 44.10 tok/s measurement (run-20260918-125026) and the denominator is a nominal peak, not a measured one."
+mde_pct = 3.6
+why_tempting = "The model fits in VRAM and the card is '640 GB/s', so it feels like there is 2x sitting in flags — which is what motivates a flag sweep. The sweep found nothing (see engine-flag-defaults-neutral), and the roofline says why: at ~50% of peak the remaining headroom is under 2x even with a perfect kernel. This is the stopping condition for local search, and it is the argument for structural work instead."
+falsifier = "rocprofv3 or a pure-read microbenchmark measuring achieved coalesced read bandwidth on this card, compared against the 640 GB/s denominator this record divides by"
+falsifier_rationale = "Mechanism check on the denominator, which is the only soft number here: docs/kernels.md reports ~590 GB/s measured coalesced read (92% of nominal). If the achievable floor is 590, the fraction is 54% not 50% and the 'under 2x' bound tightens further — the direction of the correction matters more than the digit, and a denominator error does not change the conclusion that flags cannot buy 2x."
+falsifier_parser = "shell"
+replication_cmd = "python3 bench/bench.py --configs kv16 --ctx 65536 --prompts 0 --reps 3"
+replication_parser = "bench.py"
+raw_run_ids = ["run-20260918-125026", "run-20260918-132955"]
+doc_evidence = "docs/kernels.md:1 (where the gap is), README.md (Headline)"
+build = "llama-prism-b10685-7dffb15 (PrismML ROCm release, fat multi-arch); models/Ternary-Bonsai-2-27B-PQ2_0.gguf"
+date = "2026-09-18"
+
+# ---------------------------------------------------------------------------
+# Speculative decoding — the one lever that beat the floor. Provisional under
+# production, which runs reasoning ON.
+# ---------------------------------------------------------------------------
+
+[[finding]]
+id = "ngram-simple-copy-heavy-reasoning-off"
+status = "provisional"
+verdict = "adopted"
+claim_kind = "effect"
+observation = "on a rename-a-class-through-a-module edit (spec_bench.py), thinking off, f16 KV: none 49.42 -> ngram-simple 146.96 tok/s (+197.4%), ngram-mod 102.41 (+107.2%); on q4_0 KV: 46.76 -> 84.20 (+80.1%)"
+mechanism = "ngram drafting needs no draft model: it matches a repeated n-gram against the context and verifies several tokens per weight read. The measured output is ~95% copied, so acceptance is high and the weight read is amortised. It cannot pay on prose, where nothing repeats."
+workload_class = "spec-decode"
+n_per_arm = 1
+effect_pct = 197.4
+ci95 = [193.8, 201.0]
+interval_basis = "point effect widened by the harness MDE at reps=1 (3.6%). drafts/accepted were not parsed at the time (the log pattern missed this fork's format, fixed later), so acceptance -- the quantity the mechanism actually predicts -- was not recorded in these runs; the draft counts in bench/results/spec-kv16-ngram-simple.log are the evidence to read."
+mde_pct = 3.6
+why_tempting = "Two seductive readings, both wrong, both already on the record. (1) An earlier screen of the same flags against prose filler measured 37.78 vs 38.00 tok/s and concluded ngram was not worth using - the workload was wrong, not the flag. (2) The first spec_bench run measured none 49.44 / ngram-simple 49.36, i.e. exactly neutral, which appears to confirm (1) - but that run had reasoning ON, spent all 400 tokens thinking, returned content:'' for every arm, so the copy-heavy output being measured never happened. The gain is invisible unless thinking is off. Production runs reasoning ON, which is why this record is provisional."
+falsifier = "python3 bench/bench.py --configs kv4,kv4-ngram --ctx 32768 --prompts 8192 --reps 3"
+falsifier_rationale = "This is the zero-overlap boundary case, not a re-run of the edit A/B: the mechanism predicts ~0 on prose filler (it measured 37.78 vs 38.00). A gain above the MDE there refutes 'context repetition is the causal variable' and the mechanism is something else, e.g. reduced sampling overhead."
+falsifier_parser = "bench.py"
+replication_cmd = "python3 bench/spec_bench.py --config kv16 --runs none,ngram-simple,ngram-mod --thinking off --ctx 32768 --n-predict 400"
+replication_parser = "spec_bench.py"
+raw_run_ids = ["spec-20260918-141649", "spec-20260918-142507", "spec-20260918-140951"]
+doc_evidence = "bench/RESULTS.md:24 (the tables and the two traps)"
+build = "llama-prism-b10685-7dffb15 (PrismML ROCm release, fat multi-arch); models/Ternary-Bonsai-2-27B-PQ2_0.gguf"
+date = "2026-09-18"
+not_settled_because = "every number was measured with thinking OFF (spec_bench defaults to --thinking off), and production ships reasoning ON (README.md:133 THINKING=on). Under the production assumption the effect is unmeasured, and the one reasoning-ON control run measured exactly neutral (49.36 vs 49.44). Promote only on a pi-turn measurement at ctx 65536 with reasoning on."
+
+[[finding]]
+id = "ngram-cache-regresses"
+status = "provisional"
+verdict = "rejected"
+claim_kind = "effect"
+observation = "ngram-cache 43.65 tok/s vs none 49.42 on the same copy-heavy edit, same server, thinking off (-11.7%)"
+mechanism = "the cache variant drafts from a persistent n-gram store rather than the live context; the drafts it produces are accepted less often than the verification they cost, so it loses time rather than saving it."
+workload_class = "spec-decode"
+n_per_arm = 1
+effect_pct = -11.7
+ci95 = [-15.3, -8.1]
+interval_basis = "point effect widened by the harness MDE at reps=1 (3.6%)."
+mde_pct = 3.6
+why_tempting = "A cache of previously seen n-grams sounds strictly better than matching inside the current context: more drafts, more reuse, no dependence on what happens to be in the window. It is the natural 'make it bigger' instinct applied to a mechanism that already works, and it is excluded from the shipped configs for exactly this reason."
+falsifier = "grep 'draft acceptance' bench/results/spec-kv16-ngram-cache.log bench/results/spec-kv16-ngram-simple.log"
+falsifier_rationale = "Mechanism check: the claim is that acceptance is too low to pay for verification. If ngram-cache's acceptance is at least ngram-simple's, the regression comes from somewhere else (draft length, the cache lookup itself) and the mechanism here is wrong. The logs exist; the counter pattern landed after this run, so re-reading them is the cheapest possible check."
+falsifier_parser = "shell"
+replication_cmd = "python3 bench/spec_bench.py --config kv16 --runs none,ngram-cache --thinking off --ctx 32768 --n-predict 400"
+replication_parser = "spec_bench.py"
+raw_run_ids = ["spec-20260918-140951"]
+doc_evidence = "bench/RESULTS.md:24 (table row), bench/configs.py (SPEC_FLAGS excludes it)"
+build = "llama-prism-b10685-7dffb15 (PrismML ROCm release, fat multi-arch); models/Ternary-Bonsai-2-27B-PQ2_0.gguf"
+date = "2026-09-18"
+not_settled_because = "one run, one prompt, thinking off, and the draft/accept counters were not being parsed when it ran, so the proposed mechanism is inferred from the rate alone. Promote on a repeat with the counters recorded."
+
+# ---------------------------------------------------------------------------
+# Thinking control and the reasoning flags.
+# ---------------------------------------------------------------------------
+
+[[finding]]
+id = "thinking-effort-medium-beats-coerced-off"
+status = "provisional"
+verdict = "adopted"
+claim_kind = "effect"
+observation = "same coding prompt, same server, through pi: PI_THINKING=medium 244 output tokens / 6.4 s wall / 2.9 s TTFT vs off 596 tokens / 14.9 s / 11.4 s — 2.3x faster, and it beat 'off'"
+mechanism = "the model card warns that unsupported effort values behave like xhigh. 'off' is not one of the three values the model implements, so it does not switch thinking off — it makes it expensive. 'medium' is a real branch. The chat template was patched (config/bonsai-chat-template.jinja) to map unknown reasoning_effort values onto xhigh instead of raising, which is why Claude Code's default 'high' no longer 500s and also why 'off' is coerced upward."
+workload_class = "agent-turn"
+n_per_arm = 1
+effect_pct = 57.0
+ci95 = [52.0, 62.0]
+interval_basis = "point effect (time saved: (14.9-6.4)/14.9) widened by an assumed 5% run-to-run band; no MDE can be quoted honestly here because examples/pi-sdk/bench_pi.ts persists no replicates and pi reports reasoning_tokens as 0 for this provider."
+mde_pct = 5.0
+why_tempting = "'off' should be the fastest setting: thinking costs tokens and tokens cost time, so switching thinking off must be the win. The measured ordering is reversed. The same intuition makes 'set the thinking budget to 0' look like the clean server-side control instead of the template-level effort value."
+falsifier = "grep -n 'reasoning_effort' config/bonsai-chat-template.jinja"
+falsifier_rationale = "Mechanism check on the coercion, which is the whole causal claim: if the template maps 'off' onto a genuinely low-effort branch (or passes it through untouched), the coerced-xhigh story is wrong and the 2.3x needs another explanation. Reading the mapping is cheap and offline; the alternative is another 15 s pi turn to re-observe the same ordering."
+falsifier_parser = "shell"
+replication_cmd = "python3 bench/reasoning_bench.py --config kv4 --ctx 32768"
+replication_parser = "reasoning_bench.py"
+raw_run_ids = []
+doc_evidence = "bench/RESULTS.md:202 (the table), README.md:209, README.md:240 (the template patch), commit aac5386 and commit b50e432"
+build = "llama-prism-b10685-7dffb15 (PrismML ROCm release, fat multi-arch); models/Ternary-Bonsai-2-27B-PQ2_0.gguf"
+date = "2026-09-18"
+not_settled_because = "the pi-level numbers were never persisted as a raw run -- only as a table in RESULTS.md:207-210 -- and the reasoning-*.json runs that DO exist are the server-level control, which truncates every setting at max_tokens (400 and 900 tokens) so it cannot resolve the effort effect. The caveat is documented at RESULTS.md:219-222: pi reads reasoning_tokens as 0, so the thinking/answer split is inferred from output-token counts rather than read."
+
+[[finding]]
+id = "reasoning-budget-0-inert"
+status = "rejected"
+verdict = "rejected"
+claim_kind = "equivalence"
+observation = "reasoning-budget 0 vs unrestricted: byte-identical samples and reasoning_chars (1497/1497 at max_tokens 400, 3074/3074 at 900), wall 10622.1 vs 10640.9 ms (0.2%) and 20755.0 vs 20679.2 ms (0.4%)"
+mechanism = "the flag is accepted by the server but nothing on this build's sampler path consumes it for the template-driven reasoning flow; the effort value in the chat template is what actually gates thinking. run_llamacpp.sh:130-131 passes it straight through, so it looks wired up."
+workload_class = "reasoning"
+n_per_arm = 2
+effect_pct = 0.4
+ci95 = [-2.1, 2.9]
+interval_basis = "equivalence bound: +/- the harness MDE at reps=2 (2.5%, plan defect 3). Sampled at two max_tokens settings (400 and 900), each with both settings, hence n_per_arm = 2."
+mde_pct = 2.5
+why_tempting = "README.md:134 documents REASONING_BUDGET with '0 = unlimited', and run_llamacpp.sh:130-131 forwards it to --reasoning-budget, so the whole chain reads as functional and the flag looks like the natural server-side control for a long agent turn. A bounded thinking budget is exactly what you want, which is why it gets reached for a second time. Note the documentation contradicts itself: README.md:215 says the flag has no effect on this build."
+falsifier = "grep -n -i budget bench/results/reasoning-kv4-reasoning-budget_0.log"
+falsifier_rationale = "Mechanism check: if the server log shows generation stopping on a budget boundary (rather than EOS or max_tokens) while the output still matches the unrestricted arm byte-for-byte, the flag is read but ignored downstream — a different fault from 'the flag is inert', and it changes where the fix goes."
+falsifier_parser = "shell"
+replication_cmd = "python3 bench/reasoning_bench.py --config kv4 --ctx 32768"
+replication_parser = "reasoning_bench.py"
+raw_run_ids = ["reasoning-20260918-131412", "reasoning-20260918-131504"]
+doc_evidence = "bench/RESULTS.md:224, README.md:215, README.md:134 (the contradicting doc), scripts/run_llamacpp.sh:130"
+build = "llama-prism-b10685-7dffb15 (PrismML ROCm release, fat multi-arch); models/Ternary-Bonsai-2-27B-PQ2_0.gguf"
+date = "2026-09-18"
+
+# ---------------------------------------------------------------------------
+# Kernel work — one attempt, one measured regression, several ruled out.
+# ---------------------------------------------------------------------------
+
+[[finding]]
+id = "nwarps8-prism-regresses"
+status = "provisional"
+verdict = "rejected"
+claim_kind = "effect"
+observation = "-8.6% TG at a 12-token prompt (47.6 -> 43.5 tok/s) and -0.8% at 32,534 (39.4 -> 39.1); from the raw runs: release {47.79, 47.62} vs local build {44.11, 43.51}, so every patched run is below every control run at short context"
+mechanism = "blocks_per_iter = vdr * nwarps * warp_size / qi = 8 * nwarps, and blocks_per_row_x = ncols_x / qk = 40 for K=5120, 48 for 6144, 136 for 17408 (PQ2_0 qk=128). nwarps=1 gives 8, which divides all three exactly (5 balanced iterations, no cross-warp reduction). nwarps=8 gives 64 > 40, so each thread does exactly one iteration with 37.5% of the 256 threads idle, then pays for an 8-warp shared-memory reduction to produce a single row value."
+workload_class = "kernel"
+n_per_arm = 2
+effect_pct = -8.6
+ci95 = [-11.1, -6.1]
+interval_basis = "point effect widened by the harness MDE at reps=2 (2.5%). Two independent runs per arm at ctx 65536 (run-20260918-135608 and 135815 on the release binary; 135617 and 140003 on the local build) agree within each arm, which is stronger than the docs' single pair of 47.6/43.5, but the arms differ by build as well as by patch (see confound)."
+mde_pct = 2.5
+why_tempting = "calc_nwarps (mmvq.cu:406) returns 8 warps for Q4_0/Q4_1/Q5_*/Q8_0/Q2_K/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS on RDNA4 and 1 for everything else. PQ2_0/Q2_0/Q1_0 are absent, and the fork tunes them for NVIDIA (mmvq.cu:298) with no AMD equivalent — it reads as a plain omission, and upstream PR #19478 measured a real Q4_0 win from exactly this change. The Q4_0 case has 4x smaller blocks, so the same warp count covers all of K there and over-provisions here; that is the step the intuition skips."
+falsifier = "rocprofv3 --kernel-trace --output-format csv -d /tmp/nwarps -- <llama-bench> -m models/Ternary-Bonsai-2-27B-PQ2_0.gguf -ngl 99 -fa on -ctk f16 -ctv f16 -p 0 -n 128 -d 0, on the patched build, and read the occupancy counters"
+falsifier_rationale = "Mechanism check: the claim is idle lanes plus an 8-warp reduction for one row value. If the nwarps=8 kernel shows no occupancy penalty, the arithmetic story is wrong and any surviving regression is something else. Note the build confound is NOT testable this way — that needs the three-arm build protocol, which is the replication field's job."
+falsifier_parser = "shell"
+replication_cmd = "./bench/compare_bins.sh <baseline-binary> <patched-binary> --config kv16 --prompts 0,32768"
+replication_parser = "compare_bins.sh"
+raw_run_ids = ["run-20260918-135608", "run-20260918-135815", "run-20260918-135617", "run-20260918-140003"]
+doc_evidence = "docs/kernels.md:128 (the table and the arithmetic), commit d8afe65 (revert), commit b40ac1f (fork revert)"
+build = "release = llama-prism-b10685-7dffb15 (fat multi-arch); local = prism-llama-src/build/bin/llama-server (gfx1201-only, patch bfa9b43 built 13:54:56, reverted b40ac1f 14:07)"
+date = "2026-09-18"
+not_settled_because = "the A/B is confounded by BUILD, not just by patch: every local-build run is patched and every release-binary run is unpatched, so the delta is patch + ISA target + link layout. There is no same-recipe unpatched control build in these four runs, and a same-recipe control is what the three-arm protocol (plan 'Protocol corrections') requires."
+confound = "release fat multi-arch binary (17,896 B) vs local gfx1201-only build (12,576 B) — the patch build only ever ran with AMDGPU_TARGETS=gfx1201 and --offload-arch=gfx1201, and build configuration is itself a measured 8-9% confound. Re-run as control-build vs patched-build vs release-binary, interleaved."
+
+[[finding]]
+id = "gqa-amplification-not-the-cause"
+status = "rejected"
+verdict = "rejected"
+claim_kind = "effect"
+observation = "the GQA amplification does not explain the context slope: at 32,534 tokens f16 KV moves ~3.5x the bytes of q4_0 through the same kernel and is +64.8% faster (41.41 vs 25.13 tok/s), which is the opposite of what a traffic-amplification theory predicts"
+mechanism = "the 6x is real in the code (launch_fattn<D,1,1> hardcodes ncols2 = 1 at fattn-vec.cuh:543 and the kernel indexes K/V per Q head at fattn-vec.cuh:110, so six sibling blocks stream the same KV rows), but it applies identically to f16 and q4_0 because it is a property of the kernel shape, not of the cache format. It therefore cannot distinguish them. Whatever the limiter is scales with quantisation of the cache, not with bytes moved."
+workload_class = "engine-decode"
+n_per_arm = 1
+effect_pct = 64.8
+ci95 = [61.2, 68.4]
+interval_basis = "same measurement and basis as kv-cache-type-f16-fastest; the record is a refutation, so the number quoted is the observation that refutes the prediction."
+mde_pct = 3.6
+why_tempting = "The bandwidth arithmetic closes neatly: 18 KiB/token x 6 = ~211-244 GB/s, which is the same ceiling the GEMV path already reaches, and 6 is also the constant amplification factor implied by a linear slope that costs 43% of throughput for 8% more bytes. It is a true fact about the source, it was found by reading the code, and it is still not the explanation — a reminder that every source-reading conclusion in the previous session was refuted by the first benchmark that touched it."
+falsifier = "rocprofv3 --kernel-trace --output-format csv -d /tmp/gqa -- <llama-bench> -m models/Ternary-Bonsai-2-27B-PQ2_0.gguf -ngl 99 -fa on -ctk f16 -ctv f16 -p 0 -n 128 -d 32768, and again with -ctk q4_0 -ctv q4_0, comparing per-step global-load counts between the two arms"
+falsifier_rationale = "Mechanism check: if the vec kernel's global-load count per step differs by the GQA ratio between the two arms, the amplification IS quantisation-dependent and this refutation is wrong. The GQA grouping fix (kernels.md:208-215) is still worth doing after the load width is fixed — this record only says it is not the discriminator."
+falsifier_parser = "shell"
+replication_cmd = "python3 bench/bench.py --configs kv16,kv4 --ctx 32768 --prompts 32768 --reps 3"
+replication_parser = "bench.py"
+raw_run_ids = ["run-20260918-132955"]
+doc_evidence = "docs/kernels.md:65 (first conclusion, since refuted)"
+build = "llama-prism-b10685-7dffb15 (PrismML ROCm release, fat multi-arch); models/Ternary-Bonsai-2-27B-PQ2_0.gguf"
+date = "2026-09-18"
+
+[[finding]]
+id = "mma-or-tile-forcing-cannot-serve-full-window"
+status = "rejected"
+verdict = "rejected"
+claim_kind = "effect"
+observation = "forcing the TILE/MMA path materialises an f16 copy of the whole KV cache on every op: ~4.9 GB/step at 32K against the current 3.6 GB, i.e. ~17 GB at 262144"
+mechanism = "BEST_FATTN_KERNEL_TILE sets need_f16_K/V (fattn.cu:551-555) and fattn-common.cuh:1022-1083 then builds the f16 copy per op. At the full window that copy alone exceeds the card. MMA_F16 has the same problem in a different place."
+workload_class = "kernel"
+n_per_arm = 0
+effect_pct = -36.0
+ci95 = [-39.6, -32.4]
+interval_basis = "derived from documented byte counts (4.9 vs 3.6 GB/step), not from a benchmark: the +/- n=1 MDE band is a placeholder and this record is a feasibility rejection, not an effect claim."
+mde_pct = 3.6
+why_tempting = "The MMA/tile kernels are the fast paths on other hardware and the vec kernel is the one that is demonstrably slow, so 'use the better kernel' looks like the cheapest possible win — a dispatch change rather than a kernel rewrite. The cost is not in the kernel but in the f16 staging it requires, which only shows up once you follow need_f16_K/V."
+falsifier = "python3 bench/bench.py --configs kv16 --ctx 65536 --prompts 32768 --reps 2"
+falsifier_rationale = "Run against a TILE-forced build, watching vram_mb_after_load and per-step VRAM: if VRAM does not grow by roughly the KV size on the first decode step, the copy is not materialised as claimed and the rejection is wrong."
+falsifier_parser = "bench.py"
+replication_cmd = "n/a (source-level feasibility argument; docs/kernels.md:217)"
+replication_parser = "none"
+raw_run_ids = []
+doc_evidence = "docs/kernels.md:217 (do not force BEST_FATTN_KERNEL_TILE), docs/kernels.md:481 (roadmap item 9, rejected with reasons)"
+build = "source review against the PrismML fork (no run)"
+date = "2026-09-18"
+
+[[finding]]
+id = "lut-dequant-slower-on-gpu"
+status = "rejected"
+verdict = "rejected"
+claim_kind = "effect"
+observation = "LUT/table dequantisation measured 2.34x / 1.87x / 1.75x longer than dequant kernels for W4 / W2 / W1 on A100"
+mechanism = "the LUT trick is a register-file byte shuffle that no GPU exposes as an instruction; T-MAC, where it works, is CPU-only."
+workload_class = "kernel"
+n_per_arm = 0
+effect_pct = -134.0
+ci95 = [-137.6, -130.4]
+interval_basis = "literature figure transcribed from the roadmap review; the band is the n=1 MDE placeholder and is not meaningful for an external measurement."
+mde_pct = 3.6
+why_tempting = "A 2-bit weight is 4 values, so a lookup table dequant looks like the natural way to avoid arithmetic entirely, and it is a well-published idea (T-MAC, LUT-GEMM). On this hardware the shuffle is the expensive part, which is why the published wins are CPU-side."
+falsifier = "implement the 16-entry LUT dequant for one PQ2_0 block and time it against the existing vec_dot_pq2_0_q8_1 on this card with rocprofv3; reject the rejection only if it is not >=1.7x slower"
+falsifier_rationale = "The claim is a transfer argument (A100 measurement applied to RDNA4), so the falsifier has to be the same measurement on this hardware. If RDNA4's byte-permute makes the LUT path free, the literature result does not transfer and this record is wrong. Cheaper proxy if the kernel is not written yet: count the permute instructions needed per block in the generated ISA."
+falsifier_parser = "shell"
+replication_cmd = "n/a (literature result, not measured on this box; docs/kernels.md:481)"
+replication_parser = "none"
+raw_run_ids = []
+doc_evidence = "docs/kernels.md:481 (roadmap item 9, rejected with reasons)"
+build = "literature + source review (no run on this box)"
+date = "2026-09-18"
+
+[[finding]]
+id = "draft-model-speculation-unavailable"
+status = "rejected"
+verdict = "rejected"
+claim_kind = "effect"
+observation = "0 usable drafters: Bonsai 2 ships no MTP, DFlash or dspark pack, so -md / draft-mtp / draft-dspark have nothing to point at"
+mechanism = "the model-draft speculative paths in llama.cpp need a second model or an MTP head in the pack. The only candidates (ProCreations/Ternary-Bonsai-2-27B-{MTP,DFlash2}) are third-party, unreferenced by PrismML, and untested here. ngram drafting needs no drafter, which is why it is the only speculation in use."
+workload_class = "spec-decode"
+n_per_arm = 0
+effect_pct = 0.0
+ci95 = [-3.6, 3.6]
+interval_basis = "an availability claim, not an effect: the band is the n=1 MDE placeholder."
+mde_pct = 3.6
+why_tempting = "Speculative decoding is the documented way past the bandwidth floor, and 'there is an MTP pack on HuggingFace' is one search away. It is not PrismML's, does not match this quantisation, and the expected value of debugging it is negative against ngram drafting, which already measured +80% to +197% on this workload."
+falsifier = "strings models/Ternary-Bonsai-2-27B-PQ2_0.gguf | grep -ci mtp"
+falsifier_rationale = "Cheap pack inventory rather than a Hub search: if the PQ2_0 GGUF carries a draft/MTP head, the path is available and this record is wrong. Read the header, do not re-derive the conclusion from a web search."
+falsifier_parser = "shell"
+replication_cmd = "n/a (pack inventory; bench/RESULTS.md:185)"
+replication_parser = "none"
+raw_run_ids = []
+doc_evidence = "bench/RESULTS.md:185 (things that did not work out)"
+build = "llama-prism-b10685-7dffb15 model pack inventory"
+date = "2026-09-18"
+
+# ---------------------------------------------------------------------------
+# Open: real questions with a known falsifier. Do not re-derive, pick one up.
+# ---------------------------------------------------------------------------
+
+[[finding]]
+id = "which-fa-kernel-each-kv-type-runs"
+status = "open"
+verdict = "pending"
+claim_kind = "unknown"
+observation = "unknown: profile_kernels.sh:40 hardcodes -ctk q4_0 -ctv q4_0, so the only attribution tool in the repo has never profiled an f16 KV run — 0 of the 4 profile-* runs cover the f16 arm"
+mechanism = "the FA selector splits on quantisation: at batch 1 quantised K/V returns VEC, but non-quantised K/V returns VEC only when !gqa_opt_applies and otherwise falls through to TILE (fattn.cu:519-533, :376-389). If f16 lands on TILE and q4_0 on VEC, part of the measured 65% is kernel choice rather than dequantise cost — the central mechanism record would need restating, not retracting."
+workload_class = "kernel"
+n_per_arm = 0
+why_tempting = "The KV table (f16 41.4 / q8_0 34.4 / q4_0 25.1) reads as a clean single-variable experiment over cache type. It is not: the kernel the server picks can differ between arms, and the selector's own fallthrough makes that easy to miss. This is the cheapest genuinely open question in the repo — one profile run with -ctk f16."
+falsifier = "grep -l flash_attn_ext_vec bench/results/profile-*/decode-summary.txt"
+falsifier_rationale = "Answers the question straight from the traces already on disk: if the summary of a decode profile shows flash_attn_ext_vec, VEC is what ran at depth. To discriminate the arms, profile twice with different -ctk values (requires making the KV flags overridable at profile_kernels.sh:40) and compare kernel names. If both arms run flash_attn_ext_vec, the selector is not the confound and the dequantise explanation stands unchanged."
+falsifier_parser = "shell"
+replication_cmd = "KV_TYPE=f16 ./bench/profile_kernels.sh models/Ternary-Bonsai-2-27B-PQ2_0.gguf"
+replication_parser = "shell"
+raw_run_ids = ["profile-20260918-133238", "profile-20260918-133337", "profile-20260918-133436", "profile-20260918-133540"]
+doc_evidence = "docs/kernels.md:424 (roadmap item 2), bench/profile_kernels.sh:40"
+build = "llama-prism-b10685-7dffb15 (PrismML ROCm release, fat multi-arch)"
+date = "2026-09-18"
+
+[[finding]]
+id = "checkpoint-restore-fires"
+status = "open"
+verdict = "pending"
+claim_kind = "unknown"
+observation = "unknown: 32 checkpoints at ~155 MiB of PARTIAL_ONLY state each (~5 GiB) are configured on by default and the kv4-cache config has never been run"
+mechanism = "the 48 linear-attention layers carry recurrent state that a plain KV trim cannot rewind, so the server must restore a checkpoint rather than re-prefill. Upstream fixes for a pos_min bug that makes the checkpoint search always fail (PRs #23121, #24797) are NOT in this fork, so the search may always fail and silently fall back to a full re-prefill — safe, but it costs the cache the whole design depends on."
+workload_class = "agent-turn"
+n_per_arm = 0
+why_tempting = "--cache-ram 8192, --ctx-checkpoints 32 and --cache-idle-slots are already on by default, so the kv4-cache config looks like a near no-op and gets skipped. The live question is not whether the flags are set but whether the restore path works on a hybrid recurrent model in this fork."
+falsifier = "grep -c 'restored context checkpoint' bench/results/agent-*.log"
+falsifier_rationale = "Counts the mechanism directly: pair it with a count of 'forcing full prompt re-processing' in the same log. A tok/s number cannot distinguish a working restore from a cheap re-prefill, and the two log lines can. Zero restores with a healthy cacheRead is the failure this record predicts."
+falsifier_parser = "shell"
+replication_cmd = "python3 bench/agent_bench.py --configs kv4-cache,kv4 --ctx 262144 --turns 4"
+replication_parser = "agent_bench.py"
+raw_run_ids = []
+doc_evidence = "docs/kernels.md:439 (roadmap item 4), bench/RESULTS.md:176, bench/configs.py (kv4-cache)"
+build = "llama-prism-b10685-7dffb15 (PrismML ROCm release, fat multi-arch)"
+date = "2026-09-18"
+
+[[finding]]
+id = "vulkan-head-to-head"
+status = "open"
+verdict = "pending"
+claim_kind = "unknown"
+observation = "0 head-to-head runs: a same-commit Vulkan build exists and runs with ternary kernels present, and has never been benchmarked against ROCm on this box"
+mechanism = "community RDNA4 data has Vulkan ahead on decode for a different model and quant (Llama-2-7B Q4_0: 137 vs 101 tok/s tg128), attributed to RDNA4 running wave32 — which is a reason to expect a difference in the GEMV and attention kernels this model is bound by, but not evidence that it transfers."
+workload_class = "engine-decode"
+n_per_arm = 0
+why_tempting = "A second backend is a whole-configuration change, and the existing harness switches binary with one env var (BENCH_BIN), so the experiment costs minutes. It is also the kind of result that quietly invalidates every other number in this ledger if it lands the other way."
+falsifier = "grep -c fwht bench/results/server-kv16-ctx32768.log"
+falsifier_rationale = "Same-implementation check before any number is read: if the Vulkan build has no fwht/vec_dot_pq2_0 symbols in its kernel trace, it is not the same implementation and the comparison is between two different models. Point the grep at a Vulkan run's log once one exists."
+falsifier_parser = "shell"
+replication_cmd = "BENCH_BIN=$VULKAN_LLAMA_SERVER python3 bench/bench.py --configs kv16 --ctx 32768 --prompts 8192,32768 --reps 3"
+replication_parser = "bench.py"
+raw_run_ids = []
+doc_evidence = "docs/kernels.md:467 (roadmap item 7), bench/RESULTS.md:197"
+build = "llama-prism-b10685-7dffb15 ROCm vs the same-commit -bin-ubuntu-vulkan-x64 build"
+date = "2026-09-18"
+
+[[finding]]
+id = "exp2f-in-fa-kernels"
+status = "open"
+verdict = "pending"
+claim_kind = "unknown"
+observation = "0 occurrences of exp2f in this tree, and the FA kernels call expf on paths that run at the same cadence as the KQ dot (fattn-tile.cuh:301) — upstream PR #23441 made this change and measured +4.9% pp512 on gfx1151"
+mechanism = "without -ffast-math, expf expands to the software exp path on RDNA. exp2f maps to the hardware instruction, and any exp can be rewritten as exp2(x * log2(e)). The change is about ten lines."
+workload_class = "kernel"
+n_per_arm = 0
+why_tempting = "It is a ten-line change with a published upstream measurement on comparable AMD hardware, which makes it look like free prefill. It is not free: it has never been built here, and the transfer from gfx1151 to gfx1201 is assumed, not measured."
+falsifier = "llvm-objdump -d --mcpu=gfx1201 libggml-hip.so | grep -c v_exp_f32"
+falsifier_rationale = "Compare the count before and after the change: if the software exp sequence is still present afterwards, the mapping did not happen and the +4.9% cannot be reproduced for the stated reason. A prefill number alone would not tell you which of the two happened."
+falsifier_parser = "shell"
+replication_cmd = "python3 bench/bench.py --configs kv16 --ctx 32768 --prompts 32768 --reps 3"
+replication_parser = "bench.py"
+raw_run_ids = []
+doc_evidence = "docs/kernels.md:433 (roadmap item 3)"
+build = "not built; source review against the PrismML fork"
+date = "2026-09-18"
+
+[[finding]]
+id = "kv8-small-decode-anomaly"
+status = "open"
+verdict = "pending"
+claim_kind = "unknown"
+observation = "unexplained: kv8-small (q8_0 KV with -b 512 -ub 128) measured 25.31 tok/s TG at a 32,534-token prompt against 34.38 for kv8 (identical KV, default batch) — a 26.4% decode drop from a batch-size change, while its PP fell 658 -> 310 as documented"
+mechanism = "unknown. The documented trade is that a smaller batch slows prompt processing while a faster KV type buys back decode (bench/RESULTS.md:108-138). PP moving 658 -> 310 is that trade; decode dropping 34.38 -> 25.31, and landing on q4_0's 25.13, is not explained by anything written down."
+workload_class = "engine-decode"
+n_per_arm = 1
+why_tempting = "The kv8-small row exists to answer 'can q8_0 fit the full window', a yes/no VRAM question, so its throughput number is easy to read as a bare cost of the smaller batch and move past. A 26% decode drop is not a cost of the batch; it is either a measurement artefact or a second effect that would change the 262K recommendation."
+falsifier = "python3 bench/bench.py --configs kv8,kv8-small,kv8-ub128 --ctx 32768 --prompts 32534 --reps 3"
+falsifier_rationale = "Mechanism check: if -ub alone moves decode, the batch affects the decode path and not just prefill; if the drop disappears at reps 3, it was a cold-rep artefact (--no-warmup is in BASE, so rep 1 is cold and the median at reps 1 is a cold measurement)."
+falsifier_parser = "bench.py"
+replication_cmd = "python3 bench/bench.py --configs kv8,kv8-small --ctx 32768 --prompts 32534 --reps 3"
+replication_parser = "bench.py"
+raw_run_ids = ["run-20260918-135013", "run-20260918-133054"]
+doc_evidence = "bench/RESULTS.md:108 (the batch/VRAM trade table)"
+build = "llama-prism-b10685-7dffb15 (PrismML ROCm release, fat multi-arch); models/Ternary-Bonsai-2-27B-PQ2_0.gguf"
+date = "2026-09-18"
+
+# ---------------------------------------------------------------------------
+# Harness defects that produced false measurements. Superseded, but recorded
+# because the same shape of bug is what made the speculation number provisional.
+# ---------------------------------------------------------------------------
+
+[[finding]]
+id = "harness-recorded-ok-on-zero-tokens"
+status = "superseded"
+verdict = "superseded"
+claim_kind = "effect"
+observation = "run-20260918-124643 recorded tg_tokens_per_second 0.0 at all three prompt sizes with ok: true and predicted_n 0; spec-20260918-140839 recorded predicted_n 1 with sample '', and spec-20260918-140951 recorded sample '' for all four spec arms with real-looking rates"
+mechanism = "ok defaulted to True (spec_bench.py:130) and nothing asserted predicted_n > 0 or content != ''; spec_bench read body.get('content'), a key that does not exist on a chat-completions response, so the one field that would have made an empty completion visible in the artefact was always empty. A reasoning model with default effort spent the whole token budget thinking, so the workload being measured never ran and the harness still reported a measurement."
+workload_class = "harness"
+n_per_arm = 0
+effect_pct = 0.0
+ci95 = [-3.6, 3.6]
+interval_basis = "not an effect; kept only so the record is uniform."
+mde_pct = 3.6
+why_tempting = "A rate that prints is a rate that was measured. The failure mode is invisible in the artefact exactly when it matters — the run looks like a slow configuration, not a broken one, so the natural next move is to tune the flags instead of checking predicted_n. This is why the speculation figure is provisional and why the fix belongs in a choke point (plan step 1), not in one harness."
+falsifier = "python3 -m pytest tests/test_bench.py -k zero_token"
+falsifier_rationale = "The guard is the mechanism now, so break it deliberately: feed predicted_n=0 to check_measurement and confirm it raises MeasurementError. A guard that cannot be made to fail is not a guard, and this is the negative control for the whole precondition family."
+falsifier_parser = "shell"
+replication_cmd = "python3 bench/spec_bench.py --config kv16 --runs none --thinking on --ctx 32768 --n-predict 400"
+replication_parser = "spec_bench.py"
+raw_run_ids = ["run-20260918-124643", "spec-20260918-140839", "spec-20260918-140951"]
+doc_evidence = "commit fbb6410 (fix the measurement layer), tests/test_bench.py:206, bench/spec_bench.py:244"
+build = "pre-fix harness; local build prism-llama-src/build/bin/llama-server"
+date = "2026-09-18"
