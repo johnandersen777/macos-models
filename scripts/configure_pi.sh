@@ -12,7 +12,7 @@ set -euo pipefail
 PI_AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 MODELS_JSON="$PI_AGENT_DIR/models.json"
 LLAMACPP_PORT="${LLAMACPP_PORT:-8080}"
-MODEL_ID="${MODEL_ID:-qwen3.8-27b}"
+MODEL_ID="${MODEL_ID:-ternary-bonsai-2-27b}"
 # Preserve the existing Ornith entry users of the Cocore gist already have.
 ORCHESTRATOR_MODEL_ID="${ORCHESTRATOR_MODEL_ID:-deepreinforce-ai/Ornith-1.0-9B-GGUF:Q4_K_M}"
 
@@ -42,7 +42,7 @@ if os.path.exists(path):
         data = json.load(f)
 else:
     data = {}
-data.setdefault("providers", {})["llama-cpp"] = block()
+data.setdefault("providers", {})["llama-cpp"] = block()["llama-cpp"]
 with open(path + ".bak", "w") as f:
     json.dump(data, f, indent=2)
 with open(path, "w") as f:

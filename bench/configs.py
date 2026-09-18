@@ -1,0 +1,110 @@
+"""Named llama-server flag sets for the Ternary-Bonsai throughput sweep.
+
+Every config is a list of flags appended after the model/port/host flags that
+bench.py injects. `-fa on` is required by the model (the ternary kernels rely
+on flash attention), so it lives in BASE and no config should remove it.
+
+Context length (`-c`) is NOT part of a config: bench.py launches one server per
+(config, ctx) pair, because `-c` is fixed at launch time.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+
+# Model defaults point at what scripts/download_model.py fetches.
+MODEL = os.environ.get(
+    "BENCH_MODEL",
+    str(REPO / "models" / "Ternary-Bonsai-2-27B-PQ2_0.gguf"),
+)
+
+# The fork binary. Overridable so we can sweep builds (HIP vs CPU fallback).
+# Default is the extracted PrismML ROCm release archive.
+BINARY = os.environ.get(
+    "BENCH_BIN",
+    "/home/johnandersen777/prism-llama.cpp/rocm/llama-prism-b10685-7dffb15/llama-server",
+)
+
+# Flash attention is mandatory for this model. -np 1 matters: -c is the *total*
+# context in this build, so extra slots would split the window instead of
+# adding to it.
+BASE = ["-ngl", "99", "-fa", "on", "-np", "1", "--no-warmup"]
+
+# KV cache quantization. FP16 KV is 64 KiB/token, i.e. 16 GiB at 262144
+# tokens -- more than the card's VRAM -- so quantized KV is the only way to
+# reach the full window.
+KV_F16 = ["--cache-type-k", "f16", "--cache-type-v", "f16"]
+KV_Q8 = ["--cache-type-k", "q8_0", "--cache-type-v", "q8_0"]
+KV_Q4 = ["--cache-type-k", "q4_0", "--cache-type-v", "q4_0"]
+
+CONFIGS: dict[str, list[str]] = {
+    # Reference points.
+    "base": [*BASE],
+    "kv8": [*BASE, *KV_Q8],
+    "kv4": [*BASE, *KV_Q4],
+    # Micro-batch sweep: a larger ubatch needs a larger compute buffer, which
+    # competes with the KV cache for the last few hundred MB of VRAM.
+    "kv4-ub256": [*BASE, *KV_Q4, "-ub", "256"],
+    "kv4-ub1024": [*BASE, *KV_Q4, "-ub", "1024"],
+    # Batch/ubatch both raised: better prompt-processing throughput, hungrier.
+    "kv4-b2048": [*BASE, *KV_Q4, "-b", "2048", "-ub", "512"],
+    # Thread count matters when some layers spill to CPU.
+    "kv4-t8": [*BASE, *KV_Q4, "-t", "8"],
+    "kv4-t12": [*BASE, *KV_Q4, "-t", "12"],
+    # Avoid mmap: the whole 7.2 GB is resident either way, but this removes
+    # page-fault overhead on first touch.
+    "kv4-nommap": [*BASE, *KV_Q4, "--no-mmap"],
+    # Agent-facing: --jinja enables the GGUF's chat template (tools, thinking).
+    # (The fork already defaults it on; kept explicit to be immune to default
+    # changes.)
+    "kv4-jinja": [*BASE, *KV_Q4, "--jinja"],
+
+    # --- speculative decoding ---------------------------------------------
+    # Bonsai 2 ships no drafter (no MTP/DFlash/dspark pack exists), so the
+    # model-draft paths are unavailable. ngram speculation needs no draft
+    # model at all: it looks for a repeated n-gram in the context and drafts
+    # the continuation. Coding agents are an ideal case -- the model copies
+    # identifiers, imports and boilerplate out of the context constantly.
+    #
+    # FLAG-MODE CONFLICT: these are unverified for prompt-cache interaction,
+    # so measure them with bench/agent_bench.py before trusting them in an
+    # agent loop.
+    "kv4-ngram": [*BASE, *KV_Q4, "--spec-type", "ngram-simple"],
+    "kv4-ngram-mod": [*BASE, *KV_Q4, "--spec-type", "ngram-mod"],
+    "kv4-ngram-k": [*BASE, *KV_Q4, "--spec-type", "ngram-map-k"],
+
+    # --- prompt cache (the agent's biggest lever) -------------------------
+    # Claude Code re-sends ~40K tokens of system prompt and tool schemas on
+    # every turn. With the cache working, a turn only prefills the new
+    # messages. --ctx-checkpoints retains the snapshots needed to restore the
+    # hybrid (recurrent + attention) state to an earlier position, which this
+    # model needs because the linear layers carry state that a plain KV
+    # trim cannot rewind.
+    "kv4-cache": [
+        *BASE,
+        *KV_Q4,
+        "--cache-ram", "8192",
+        "--ctx-checkpoints", "32",
+        "--cache-idle-slots",
+    ],
+    "kv4-cache-ngram": [
+        *BASE,
+        *KV_Q4,
+        "--cache-ram", "8192",
+        "--ctx-checkpoints", "32",
+        "--cache-idle-slots",
+        "--spec-type", "ngram-simple",
+    ],
+}
+
+
+def resolve(name: str) -> list[str]:
+    """Return the flag list for a config name."""
+    try:
+        return list(CONFIGS[name])
+    except KeyError:
+        known = ", ".join(sorted(CONFIGS))
+        raise SystemExit(f"unknown config {name!r}; known: {known}") from None

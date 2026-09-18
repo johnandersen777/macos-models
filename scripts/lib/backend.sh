@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# Hardware detection, binary resolution, and per-backend defaults.
+# Sourced by scripts/run_llamacpp.sh, scripts/run.sh, and scripts/lib/common.sh
+# (not executed standalone).
+#
+#   BACKEND=auto|metal|rocm|vulkan|cpu   (env override; default: auto)
+#
+# auto detection:
+#   macOS                -> metal
+#   Linux + /dev/kfd     -> rocm   (AMD GPU, native HIP build)
+#   Linux + vulkan build -> vulkan
+#   else                 -> cpu
+#
+# IMPORTANT — the "unknown type" trap
+# ----------------------------------
+# The ternary packs (PQ2_0 / PTQ1_0) only load in the PrismML fork of
+# llama.cpp. Stock llama.cpp rejects them as unknown quant types. Worse, the
+# *dev* repo's file literally named `Q2_0` is a Prism-private type-42/g128
+# layout that stock llama.cpp loads without complaint and then decodes to
+# garbage, because it has no Hadamard activation runtime. So: always run the
+# fork binary against a `PQ2_0`/`PTQ1_0` file, never `Q2_0`, and never a stock
+# `llama-server`. resolve_llamacpp_bin enforces the first half; the second half
+# is why nothing here falls back to a PATH `llama-server` silently.
+#
+# Exports:
+#   BACKEND              resolved backend name
+#   LLAMACPP_BIN         absolute path to the fork's llama-server
+#   DEFAULT_MODEL_REPO   HF repo holding the default pack
+#   DEFAULT_QUANT        filename fragment to pick a pack from ./models
+#   GPU_OFFLOAD          default -ngl layers (999 = all)
+#   LLAMACPP_GPU_ARGS    default GPU flags (no -ngl; that comes from
+#                        GPU_OFFLOAD so existing overrides keep working)
+#   KV_TYPE              default KV cache quantisation
+#   HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES  pinned to 0 on rocm
+set -euo pipefail
+
+detect_backend() {
+    case "${BACKEND:-auto}" in
+        auto) ;;
+        metal|rocm|vulkan|cpu) echo "$BACKEND"; return ;;
+        *) echo "unknown BACKEND=$BACKEND (metal|rocm|vulkan|cpu|auto)" >&2; exit 1 ;;
+    esac
+
+    if [ "$(uname -s)" = "Darwin" ]; then
+        echo metal
+        return
+    fi
+    if [ -e /dev/kfd ]; then
+        echo rocm
+        return
+    fi
+    echo cpu
+}
+
+# Absolute path to the PrismML fork's llama-server.
+#
+# Search order: explicit override, then a repo-local vendored fork, then the
+# conventional ~/prism-llama.cpp checkout (release archives land in a
+# version-suffixed directory, so glob it), then a source build. Anything on
+# PATH is a last resort and gets a loud warning, because a stock binary is
+# exactly the failure mode this repo exists to avoid.
+resolve_llamacpp_bin() {
+    if [ -n "${LLAMACPP_BIN:-}" ]; then
+        if [ -x "$LLAMACPP_BIN" ]; then
+            echo "$LLAMACPP_BIN"
+            return
+        fi
+        echo "LLAMACPP_BIN=$LLAMACPP_BIN is not executable" >&2
+        exit 1
+    fi
+
+    local candidate
+    for candidate in \
+        "$REPO_DIR"/vendor/prism-llama.cpp/*/llama-server \
+        "$REPO_DIR"/vendor/prism-llama.cpp/build/bin/llama-server \
+        "${PRISM_LLAMACPP_DIR:-$HOME/prism-llama.cpp}"/*/llama-server \
+        "${PRISM_LLAMACPP_DIR:-$HOME/prism-llama.cpp}"/build/bin/llama-server
+    do
+        # The globs above expand to themselves when nothing matches.
+        [ -x "$candidate" ] && { echo "$candidate"; return; }
+    done
+
+    if command -v llama-server >/dev/null 2>&1; then
+        echo "warning: falling back to llama-server on PATH ($(command -v llama-server))." >&2
+        echo "         If it is not the PrismML fork, ternary models will fail or" >&2
+        echo "         decode to garbage. See README > PrismML fork." >&2
+        command -v llama-server
+        return
+    fi
+
+    echo "no llama-server found. Download the PrismML fork release" >&2
+    echo "(https://github.com/PrismML-Eng/llama.cpp/releases) into" >&2
+    echo "\${PRISM_LLAMACPP_DIR:-$HOME/prism-llama.cpp} and re-run." >&2
+    exit 1
+}
+
+BACKEND="$(detect_backend)"
+export BACKEND
+
+# The ternary packs are the whole point of this repo, so they are the default
+# on every backend. PTQ1_0 is the fallback when the KV cache will not fit:
+# it is 1.26 GB smaller at the cost of slower prompt processing.
+DEFAULT_MODEL_REPO="${DEFAULT_MODEL_REPO:-prism-ml/Ternary-Bonsai-2-27B-gguf}"
+DEFAULT_QUANT="${DEFAULT_QUANT:-PQ2_0}"
+
+case "$BACKEND" in
+    metal)
+        GPU_OFFLOAD="${GPU_OFFLOAD:-999}"
+        LLAMACPP_GPU_ARGS="${LLAMACPP_GPU_ARGS:--fa on}"
+        # Unified memory: the KV cache competes with the OS. q8_0 is the
+        # better quality/size trade when the device is 18 GB or more.
+        KV_TYPE="${KV_TYPE:-q8_0}"
+        ;;
+    rocm)
+        # Native HIP build of the fork. HIP_VISIBLE_DEVICES=0 is required:
+        # without it llama.cpp also enumerates the CPU as ROCm1.
+        GPU_OFFLOAD="${GPU_OFFLOAD:-999}"
+        # -fa on is mandatory: the ternary kernels are written against the
+        # flash-attention path, and it is also what makes quantised KV legal.
+        LLAMACPP_GPU_ARGS="${LLAMACPP_GPU_ARGS:--fa on -np 1}"
+        # 64 KiB/token at f16 (16 full-attention layers of 64) means the full
+        # 262144-token window needs 16 GiB of KV on its own -- more than the
+        # card's 16 GB. q4_0 brings that to ~4 GiB, which is what makes the
+        # full window reachable at all.
+        KV_TYPE="${KV_TYPE:-q4_0}"
+        export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}"
+        export ROCR_VISIBLE_DEVICES="${ROCR_VISIBLE_DEVICES:-0}"
+        ;;
+    vulkan|cpu)
+        # No ternary kernels for Vulkan; CPU kernels exist but are slow.
+        GPU_OFFLOAD="${GPU_OFFLOAD:-$([ "$BACKEND" = vulkan ] && echo 999 || echo 0)}"
+        LLAMACPP_GPU_ARGS="${LLAMACPP_GPU_ARGS:-$([ "$BACKEND" = vulkan ] && echo '-fa on' || echo '')}"
+        KV_TYPE="${KV_TYPE:-q8_0}"
+        ;;
+esac
+
+export DEFAULT_MODEL_REPO DEFAULT_QUANT GPU_OFFLOAD LLAMACPP_GPU_ARGS KV_TYPE

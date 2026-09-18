@@ -4,8 +4,8 @@
 # accepts that, translates it to OpenAI Chat Completions, and forwards to the
 # llama.cpp server serving our local GGUF. See ../README.md for the diagram.
 #
-# Route id ("qwen3.8-27b") is the model id Claude Code sends (ANTHROPIC_MODEL).
-# Target id ("qwen3.8-27b") is the model id forwarded to llama.cpp.
+# Route id ("ternary-bonsai-2-27b") is the model id Claude Code sends (ANTHROPIC_MODEL).
+# Target id ("ternary-bonsai-2-27b") is the model id forwarded to llama.cpp.
 schema_version = 1
 
 # llama.cpp OpenAI-compatible endpoint (started by scripts/run_llamacpp.sh).
@@ -15,10 +15,10 @@ format = "openai_chat"
 base_url = "http://127.0.0.1:8080/v1"
 
 [targets.qwen]
-id = "qwen3.8-27b"
+id = "ternary-bonsai-2-27b"
 llm_client = "llamacpp"
 
 [routes.qwen]
-id = "qwen3.8-27b"
+id = "ternary-bonsai-2-27b"
 type = "passthrough"
 target = "qwen"

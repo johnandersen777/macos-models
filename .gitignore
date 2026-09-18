@@ -14,5 +14,10 @@ __pycache__/
 *.log
 .cache/
 
+# Benchmark artifacts — regenerable, and every run would otherwise add files.
+# The curated headline table lives in bench/RESULTS.md, which IS committed.
+bench/results/
+
 # Switchyard source clone (reference only, not vendored into this repo)
 sw/
+.state/

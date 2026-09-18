@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Run the pi coding agent against the local Ternary-Bonsai model, routed
+# through the same switchyard gateway as Claude Code (OpenAI inbound). Starts
+# the model server and gateway if they are not already running — see
+# scripts/lib/common.sh.
+#
+#   bonsai-pi "explain this repo"
+#   bonsai-pi -p "list files"
+#
+# pi (npm:@earendil-works/pi-coding-agent) is executed through deno. The
+# "switchyard" provider is registered into ~/.pi/agent/models.json by
+# ensure_pi_gateway.
+#
+# To drive pi's SDK directly instead of the CLI, see examples/pi-sdk/ and the
+# SDK notes in README.
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=lib/common.sh
+. "$REPO_DIR/scripts/lib/common.sh"
+
+command -v deno >/dev/null || { echo "missing deno — install: curl -fsSL https://deno.land/install.sh | sh"; exit 1; }
+
+ensure_llamacpp
+ensure_switchyard
+ensure_pi_gateway
+
+echo "pi -> switchyard ($ROUTE) at :$SWITCHYARD_PORT -> llama.cpp :$LLAMACPP_PORT" >&2
+exec env PI_OFFLINE=1 \
+    deno run -A npm:@earendil-works/pi-coding-agent \
+    --provider switchyard --model "$ROUTE" "$@"

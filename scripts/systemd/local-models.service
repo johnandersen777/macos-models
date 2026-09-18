@@ -1,0 +1,42 @@
+# Ternary-Bonsai-2-27B llama.cpp server (PrismML fork, ROCm) — systemd unit.
+#
+# Runs the model server in the foreground so systemd supervises it directly:
+# a crash (an OOM on the 16 GB card, say) triggers Restart=always rather than
+# leaving the port dead.
+#
+# Install (as root or with sudo):
+#   sudo install -m 644 scripts/systemd/local-models.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now local-models
+#
+# Then the launchers (`bonsai-claude`, `bonsai-pi`) reuse this server — they
+# check :12434/health and only start their own if it is missing. Do NOT also
+# run `scripts/run_llamacpp.sh` manually while the service is active.
+#
+# Port 12434 (8080 is taken by the systemd embedding server on this box).
+
+[Unit]
+Description=Ternary-Bonsai-2-27B llama.cpp server (PrismML fork, ROCm, 262K ctx)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=LLAMACPP_PORT=12434
+# Full 262K window. KV_TYPE=q4_0 (the default) is what makes it fit: f16 KV
+# costs 64 KiB/token, i.e. 16 GiB at 262K, which is the whole card.
+Environment=CTX_SIZE=262144
+Environment=KV_TYPE=q4_0
+# Path to the PrismML fork's llama-server. Without this the launcher searches
+# ~/prism-llama.cpp and then falls back to a stock llama-server, which cannot
+# run the ternary packs at all.
+Environment=LLAMACPP_BIN=/home/johnandersen777/prism-llama.cpp/rocm/llama-prism-b10685-7dffb15/llama-server
+ExecStart=/home/johnandersen777/src/johnandersen777/local-models/scripts/run_llamacpp.sh
+Restart=always
+RestartSec=5
+TimeoutStartSec=900
+TimeoutStopSec=30
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

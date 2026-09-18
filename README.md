@@ -1,19 +1,30 @@
-# macos-models
+# local-models
 
-Run a local LLM fully offline and use it from **Claude Code** on macOS.
+Run a local LLM fully offline and use it from **Claude Code**, on macOS or an
+AMD-GPU Linux box.
 
-Serves [`unsloth/Qwen3.8-27B-GGUF`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)
-through [`llama.cpp`](https://github.com/ggml-org/llama.cpp) on the Metal GPU,
-and puts [NVIDIA **Switchyard**](https://github.com/NVIDIA-NeMo/Switchyard) in
-front of it as the Anthropic-format gateway Claude Code expects. The [pi coding
+Serves [`Qwen3.8-27B`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)
+through [`llama.cpp`](https://github.com/ggml-org/llama.cpp) and puts [NVIDIA
+**Switchyard**](https://github.com/NVIDIA-NeMo/Switchyard) in front of it as the
+Anthropic-format gateway Claude Code expects. The [pi coding
 agent](#pi-coding-agent-optional) is wired up too. The whole stack is local —
 once the model is downloaded, no network is ever needed.
 
-**Recommended quant on a 24 GB Mac: `UD-Q3_K_XL` (12.5 GiB)** — the best
-quality that fits the 18 GB Metal device, ~20 tok/s prompt / ~10 tok/s decode,
-and follows instructions (verified: replies `OFFLINE-OK` exactly). `Q4_K_M`
-(15.9 GiB) was tested and **does not fit** on this machine — see
-[Performance & quality notes](#performance--quality-notes).
+The hardware backend is **auto-detected** (override with `BACKEND=`):
+
+| Backend | Detected when | Runtime | Recommended quant (Qwen3.8-27B) |
+|---|---|---|---|
+| `metal` | macOS / Apple Silicon | native brew `llama-server` on Metal | `UD-Q3_K_XL` (12.5 GiB) |
+| `rocm` | Linux + AMD GPU (`/dev/kfd`) + docker | docker `ghcr.io/ggml-org/llama.cpp:server-rocm` | `jrell/...i1-IQ4_XS-GGUF-Smaller` (~13.5 GB) |
+| `vulkan` | Linux + a Vulkan `llama-server` | native `llama-server` | `UD-IQ2_XXS` (8.4 GiB) |
+| `cpu` | anything else | native `llama-server` | `UD-IQ2_XXS` (8.4 GiB) |
+
+**AMD `rocm` (this box: RX 9070 XT / 16 GB VRAM):** the recommended quant is
+`jrell/Qwen3.8-27B-i1-IQ4_XS-GGUF-Smaller` — a hybrid quant that keeps the
+attention layers at `IQ4_XS` (reasoning/coding quality) and trims the FFN to
+`IQ3_S`, purpose-built for a **16 GB VRAM budget** with MTP + long context.
+The Mac's `UD-Q3_K_XL` also fits the 16 GB card (tight, needs `-np 1` +
+q4_0 KV), but the jrell quant keeps 4.5 bpw attention at the same size.
 
 ## Architecture
 
@@ -24,14 +35,18 @@ speaks **OpenAI Chat Completions**. Switchyard translates between the two:
  Claude Code                        Switchyard                         llama.cpp
  (speaks Anthropic /v1/messages)    (proxy + format translation)       (OpenAI /v1/chat/completions)
          │                                  │                                  │
-         │  ANTHROPIC_BASE_URL              │  base_url=127.0.0.1:8080/v1      │  models/Qwen3.8-27B-UD-IQ2_XXS.gguf
-         └───── /v1/messages ───────────────►─── /v1/chat/completions ────────►───►  (Metal GPU)
+         │  ANTHROPIC_BASE_URL              │  base_url=127.0.0.1:8080/v1      │  models/*.gguf
+         └───── /v1/messages ───────────────►─── /v1/chat/completions ────────►───►  (Metal / ROCm0)
                                               ▲  passthrough route
 ```
 
 - `config/routes.toml` — the Switchyard deployment (one LLM client → llama.cpp,
-  one target, one `passthrough` route).
-- `scripts/run_llamacpp.sh` — starts `llama-server` with the cached GGUF.
+  one target, one `passthrough` route). Backend-agnostic — it only sees the
+  llama.cpp OpenAI endpoint on `127.0.0.1:8080/v1`.
+- `scripts/lib/backend.sh` — backend detection + per-backend defaults
+  (quant, GPU flags, device pin). Single source of truth.
+- `scripts/run_llamacpp.sh` — starts `llama-server` (docker on `rocm`,
+  native otherwise) with the cached GGUF.
 - `scripts/run.sh` — one-shot: starts llama.cpp, then runs Claude Code through
   Switchyard, cleans up on exit.
 - `qwen-claude` — thin wrapper (same shape as `~/.local/bin/deepseek-claude`)
@@ -40,32 +55,37 @@ speaks **OpenAI Chat Completions**. Switchyard translates between the two:
 
 ## Prerequisites
 
-| Tool | Install |
-|---|---|
-| `llama-server` (llama.cpp) | `brew install llama.cpp` |
-| `switchyard` CLI | `uv tool install 'nemo-switchyard[cli]'` |
-| `uv` | `brew install uv` or <https://docs.astral.sh/uv/getting-started/installation/> |
-| `claude` (Claude Code) | <https://claude.com/claude-code> |
+| Tool | macOS | Linux (AMD/ROCm) |
+|---|---|---|
+| `llama-server` | `brew install llama.cpp` | none — docker provides it |
+| `docker` (daemon) | optional | **required** (`rocm` backend) |
+| `switchyard` CLI | `uv tool install 'nemo-switchyard[cli]'` | same |
+| `uv` | `brew install uv` or <https://docs.astral.sh/uv/getting-started/installation/> | same |
+| `claude` (Claude Code) | <https://claude.com/claude-code> | same |
 
-macOS with Apple Silicon recommended (Metal GPU offload). This was built and
-tested on a Mac `Mac17,4` with 24 GB unified memory.
+macOS with Apple Silicon recommended (Metal GPU offload). Tested on a Mac
+`Mac17,4` with 24 GB unified memory, and on a Fedora Linux desktop with an
+AMD RX 9070 XT (16 GB VRAM, ROCm 7.2.1).
 
 ## Setup
 
 ### 1. Download the model (one-time, needs network)
 
+Defaults follow the backend — on macOS it fetches `UD-Q3_K_XL`, on an AMD box
+it fetches the jrell `i1-IQ4_XS`:
+
 ```bash
-cd ~/src/johnandersen777/macos-models
+cd ~/src/johnandersen777/local-models
 uv run --with huggingface_hub python3 scripts/download_model.py
 ```
 
-Downloads `models/Qwen3.8-27B-UD-Q3_K_XL.gguf` (12.5 GiB) by default. Idempotent
-— re-run to verify/skip; already-present files are skipped. Other quants:
+Idempotent — re-run to verify/skip; already-present files are skipped. Force a
+specific quant or repo:
 
 ```bash
 MODEL_PATTERN=UD-IQ2_XXS uv run --with huggingface_hub python3 scripts/download_model.py   # 8.4 GiB, max headroom
 MODEL_PATTERN=Q3_K_M      uv run --with huggingface_hub python3 scripts/download_model.py   # 13.8 GiB
-MODEL_PATTERN=Q4_K_M      uv run --with huggingface_hub python3 scripts/download_model.py   # 15.9 GiB — too big for a 24 GB Mac
+MODEL_PATTERN=Q4_K_M      uv run --with huggingface_hub python3 scripts/download_model.py   # 15.9 GiB — too big for 16/18 GB
 ```
 
 After this, everything below is fully offline.
@@ -79,14 +99,14 @@ ls -lh models/*.gguf
 ### 2. Run Claude Code against the local model
 
 ```bash
-cd ~/src/johnandersen777/macos-models
+cd ~/src/johnandersen777/local-models
 ./scripts/run.sh
 # non-interactive:
 ./scripts/run.sh -- -p "say hi"
 ```
 
-`run.sh` starts `llama-server` if it is not already running, waits for
-`/health`, then runs:
+`run.sh` starts `llama-server` (backend-appropriate) if it is not already
+running, waits for `/health`, then runs:
 
 ```bash
 switchyard launch claude --model qwen3.8-27b --config config/routes.toml -- <args>
@@ -95,12 +115,50 @@ switchyard launch claude --model qwen3.8-27b --config config/routes.toml -- <arg
 which hosts Switchyard in-process, sets the env vars below, and launches Claude
 Code pointed at `http://127.0.0.1:<port>`.
 
-### Optional: standalone server mode
+### One-command launchers (`~/.local/bin/qwen-claude`, `qwen-pi`)
+
+Symlinked into `~/.local/bin` (from `scripts/qwen-claude` and `scripts/qwen-pi`).
+Each starts whatever is missing and then runs the client — the model server
+(docker server-rocm on AMD, native llama-server elsewhere) **and** a persistent
+switchyard gateway, auto-started if not already healthy:
+
+```
+ Claude Code (Anthropic)         switchyard serve          llama.cpp
+ qwen-claude ──/v1/messages──► ──inbound both──► ──/v1/chat/completions──►
+ pi (OpenAI) / qwen-pi ──/v1/chat/completions──►            (same upstream)
+```
+
+`switchyard serve --inbound both` exposes OpenAI **and** Anthropic in front of
+the one llama.cpp server, so Claude Code and pi share the same gateway. The
+route bundle (`.state/routes.yaml`) is generated at runtime to point at the
+current `LLAMACPP_PORT`.
+
+```bash
+qwen-claude                          # interactive claude session
+qwen-claude -p "say hi"              # non-interactive
+qwen-pi "explain this repo"
+qwen-pi -p "list files"
+```
+
+Launchers default to `MTP=on CTX_SIZE=49152` (the fastest config that fits
+Claude Code's ~43K system prompt in 16 GB VRAM). On a machine where port 8080
+is taken (e.g. a systemd embedding server), set `LLAMACPP_PORT`:
+
+```bash
+LLAMACPP_PORT=12434 qwen-claude
+```
+
+Shared logic lives in `scripts/lib/common.sh` (`ensure_llamacpp`,
+`ensure_switchyard`, `ensure_pi_gateway`). If the running server's context
+window differs from the requested `CTX_SIZE`, the launcher restarts it (docker
+container only, on rocm).
+
+## Optional: standalone server mode
 
 For a long-lived server that any tool (not just Claude Code) can use:
 
 ```bash
-cd ~/src/johnandersen777/macos-models
+cd ~/src/johnandersen777/local-models
 
 # Terminal 1 — model + Switchyard (requires cargo build, see below)
 ./scripts/run_llamacpp.sh
@@ -120,6 +178,9 @@ cargo install --locked switchyard-server
 (`scripts/run.sh` does not need this — the `switchyard launch` path hosts the
 server in-process through the packaged PyO3 binding.)
 
+On the `rocm` backend the llama.cpp container is named
+`local-models-llamacpp`; stop it with `docker rm -f local-models-llamacpp`.
+
 ## pi coding agent (optional)
 
 [NVIDIA `pi`](https://github.com/NVIDIA-NeMo/pi-agent) (`@earendil-works/pi-coding-agent`)
@@ -127,7 +188,7 @@ is a coding agent that speaks **OpenAI Chat Completions directly**, so it hits
 `llama.cpp` with no Switchyard in the path:
 
 ```
- pi (deno) ──/v1/chat/completions──► llama.cpp ──► models/Qwen3.8-27B-Q4_K_M.gguf
+ pi (deno) ──/v1/chat/completions──► llama.cpp ──► models/*.gguf
 ```
 
 Run it the way the [Cocore gist](https://gist.github.com/4bc317a20dd60a0854470c8246b85903)
@@ -135,7 +196,7 @@ does — via `deno run -A npm:@earendil-works/pi-coding-agent` — with a local
 provider declared in `~/.pi/agent/models.json`.
 
 ```bash
-cd ~/src/johnandersen777/macos-models
+cd ~/src/johnandersen777/local-models
 
 # one-time: register llama.cpp as the "llama-cpp" provider for pi
 ./scripts/configure_pi.sh
@@ -205,57 +266,52 @@ Set by `run.sh` / `qwen-claude` (mirrors `~/.local/bin/deepseek-claude`):
 
 | Env | Default | Meaning |
 |---|---|---|
-| `MODEL` | auto (prefers `UD-Q3_K_XL`) | model path |
+| `BACKEND` | auto-detect | `metal` \| `rocm` \| `vulkan` \| `cpu`. See table at top |
+| `MODEL` | auto (best quant for backend) | model path |
 | `LLAMACPP_PORT` | `8080` | upstream port |
-| `CTX_SIZE` | `65536` | context window. Claude Code's system prompt + tools already exceed 40K tokens — keep ≥ 65536; try 131072 if RAM allows |
-| `GPU_OFFLOAD` | `auto` | layers on Metal. `auto` lets llama.cpp fit the 18 GB Metal device (required for UD-Q3_K_XL on a 24 GB Mac; `999`/all OOMs for 15.9 GB models) |
-| `THINKING` | `off` | Qwen3-family is a reasoning model; thinking burns tokens in `reasoning_content` before any `content` is produced, so it is disabled by default for Claude Code (`--reasoning off`) |
-| `LLAMACPP_EXTRA` | — | extra `llama-server` flags, e.g. `-np 1` (single slot, halves KV memory) or `--no-warmup` |
+| `CTX_SIZE` | `65536` | context window. Claude Code's system prompt + tools already exceed 40K tokens — keep ≥ 65536; try 131072 if memory allows |
+| `GPU_OFFLOAD` | `auto` (metal) / `999` (others) | layers on GPU. `auto` lets Metal fit the device |
+| `THINKING` | `off` | Qwen3-family is a reasoning model; thinking burns tokens in `reasoning_content` before any `content`, so it is disabled by default (`--reasoning off`) |
+| `MTP` | `off` | `rocm` only: `on` enables draft-MTP speculative decoding (`--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min 0.75`). Measured on this box: **~44 t/s vs ~26 t/s without (+72%)**. **48K ctx fits** (`CTX_SIZE=49152`, ~98% VRAM — just enough for Claude Code's ~43K system prompt); 64K + MTP OOMs 16 GB. `MTP_N_MAX` overrides the draft window (2 for prose, 3 for code) |
+| `LLAMACPP_EXTRA` | — | extra `llama-server` flags, e.g. `-np 1` or `--no-warmup` |
+
+On `rocm` the GPU args are pinned in `scripts/lib/backend.sh`:
+`--device ROCm0 -fa on --cache-type-k q4_0 --cache-type-v q4_0 -np 1`, with
+`HIP_VISIBLE_DEVICES=0` exported. The device pin is **required**: without it
+llama.cpp also enumerates the CPU as `ROCm1` (a `libamdhip64.so` GPF on some
+builds). `-fa on` + q4_0 KV + `-np 1` are what let a 13.5 GB model fit a
+16 GB card with a 64K window.
 
 ## Offline verification
 
 1. Download once (above).
-2. Disconnect the network (`Wi-Fi off`, or `sudo ifconfig en0 down` / airplane mode).
+2. Disconnect the network (`Wi-Fi off`, or `sudo ifconfig en0 down` / airplane
+   mode / `sudo systemctl stop NetworkManager`).
 3. `./scripts/run.sh -- -p "say hi"` — must work with zero network.
 
 Nothing in the runtime path calls home: `llama-server` serves the local GGUF,
 Switchyard runs locally, and the `switchyard launch` env overrides keep Claude
 Code off cloud auth.
 
-## Switchyard notes (research)
-
-- **What it is**: a Rust proxy + library that routes LLM traffic and translates
-  between OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages.
-  Served endpoints include `/v1/messages` (what Claude Code needs),
-  `/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/v1/stats`, `/health`.
-- **Backends**: any OpenAI-compatible endpoint — vLLM, NVIDIA NIM, Ollama, or a
-  local `llama-server` (used here). See `docs/routing_algorithms/overview.md` in
-  the clone (`sw/Switchyard`) for the "self-hosted targets" example this setup
-  is based on.
-- **`switchyard launch claude`**: hosts the native server in-process and runs
-  Claude Code against it, setting `ANTHROPIC_BASE_URL`,
-  `ANTHROPIC_AUTH_TOKEN=switchyard`, and gateway discovery
-  (`crates/…/claude_code_launcher.py`). This is the zero-cargo path used by
-  `run.sh`.
-- **Standalone**: `switchyard-server --config routes.toml --host 127.0.0.1 --port 4000`
-  (cargo binary). Same TOML schema. This is what `serve_switchyard.sh` +
-  `qwen-claude` target.
-- **Config schema**: `schema_version = 1`; `[llm_clients.*]` (format +
-  `base_url` + optional `api_key_env`), `[targets.*]` (`id` + `llm_client`),
-  `[routes.*]` (`id` + algorithm). Route `id` is the model id clients send.
-- Clone pinned at commit `9ad6744` (v0.2.0), see `sw/Switchyard`.
-
 ## Performance & quality notes
 
-Measured on a 24 GB Mac (`MTL0` exposes **18 GB** to Metal — macOS reserves the
-rest):
+### macOS (24 GB Mac, 18 GB exposed to Metal)
 
 | Quant | Size | Verdict |
 |---|---|---|
 | `UD-Q3_K_XL` | 12.5 GiB | **Recommended.** Fully offloads, ~20 tok/s prompt / ~10 tok/s decode, follows instructions (replies `OFFLINE-OK` exactly) |
-| `UD-IQ2_XXS` | 8.4 GiB | Original default. Comfortable headroom, ~10 tok/s, but answers meander ("Ready. What task?" instead of the requested reply) |
+| `UD-IQ2_XXS` | 8.4 GiB | Comfortable headroom, ~10 tok/s, but answers meander ("Ready. What task?" instead of the requested reply) |
 | `Q3_K_M` | 13.8 GiB | Fits, slightly lower quality than UD-Q3_K_XL |
 | `Q4_K_M` | 15.9 GiB | **Does not fit.** Partial offload runs at 0.7 tok/s prompt — unusable. Kept on disk for other machines |
+
+### Linux + RX 9070 XT (16 GB VRAM, `rocm`)
+
+| Quant | Size | Verdict |
+|---|---|---|
+| `jrell/...i1-IQ4_XS-GGUF-Smaller` | ~13.5 GB | **Recommended.** Hybrid: attention at IQ4_XS (reasoning/coding), FFN at IQ3_S. Purpose-built for 16 GB; fits with q4_0 KV + `-np 1` (~95% VRAM @ 48K MTP, ~0.7 GiB headroom). Measured on this box: **~26 tok/s** @ 32K, **~44 tok/s** with `MTP=on` @ 48K. 64K ctx = ~98% VRAM (no MTP); MTP at 64K OOMs |
+| `UD-Q3_K_XL` | 12.5 GiB | Fits but tight — drop to 32K/64K ctx or smaller KV. Same footprint as jrell but 3.5 bpw attention |
+| `UD-IQ2_XXS` | 8.4 GiB | Maximum headroom, noticeably lower quality |
+| `Q4_K_M` | 15.9 GiB | **Does not fit** 16 GB |
 
 The stack is quant-agnostic — pick a different one with `MODEL_PATTERN`:
 ```bash
@@ -272,6 +328,8 @@ OpenAI API and the pi agent both follow instructions correctly.
 
 ## Troubleshooting
 
+### macOS (Metal)
+
 - **`command not found: switchyard`** → `uv tool install 'nemo-switchyard[cli]'`
   (requires Python ≥ 3.12; `uv` downloads one automatically).
 - **`kIOGPUCommandBufferCallbackErrorOutOfMemory`** → model too big for the
@@ -279,14 +337,39 @@ OpenAI API and the pi agent both follow instructions correctly.
   fully offload. If you must run a big model, add `-np 1 --no-warmup` via
   `LLAMACPP_EXTRA` and drop `CTX_SIZE`.
 - **400 `exceeds the available context size`** → `CTX_SIZE=131072 ./scripts/run.sh`
+
+### Linux + AMD (`rocm`)
+
+- **`docker: permission denied`** → add user to the `docker` group:
+  `sudo usermod -aG docker $USER && newgrp docker`.
+- **port 8080 already in use** (e.g. a systemd embedding `llama-server` on this
+  box) → `LLAMACPP_PORT=12434 ./scripts/run.sh`; `run.sh` substitutes the port
+  into a temp copy of `routes.toml` automatically. Use the same `LLAMACPP_PORT`
+  for `run_pi.sh` / `configure_pi.sh`.
+- **container starts but GPU not used / `/health` never comes up** → check
+  `docker logs local-models-llamacpp`. Confirm `llama-server` lists `ROCm0`
+  only (the `HIP_VISIBLE_DEVICES=0` pin is set by `backend.sh`). First run
+  also has to `docker pull` the `server-rocm` image.
+- **model too big for 16 GB (OOM in logs)** → use the jrell `i1-IQ4_XS`
+  quant, keep `-np 1` + q4_0 KV (both on by default), drop `CTX_SIZE`.
+- **VRAM nearly full at 64K ctx** → the 13.5 GB quant + 64K q4_0 KV uses
+  ~98% of 16 GB. For headroom set `CTX_SIZE=32768` and
+  `CLAUDE_CODE_MAX_CONTEXT_TOKENS=30000`.
+- **CPU shows up as `ROCm1`** → that is expected without the pin; `backend.sh`
+  exports `HIP_VISIBLE_DEVICES=0` so only the dGPU is used.
+- **want MTP speedup** → `MTP=on ./scripts/run_llamacpp.sh` (needs a recent
+  `server-rocm` image that includes `draft-mtp`).
+
+### Any platform
+
 - **Model loads but replies empty** → the model is a reasoning model; ensure
   `THINKING` is `off` (default) so answers land in `content`, not
   `reasoning_content`.
 - **Claude Code answers "Ready. What task?"** → small-quant quirk with Claude
   Code's tool-laden system prompt; the direct API and pi follow instructions.
-  Use `UD-Q3_K_XL` for the best behavior.
-- **Slow first token on a 44K prompt** → normal for a 27B on laptop Metal;
-  later turns are fast via the prompt cache.
+  Use the recommended quant for best behavior.
+- **Slow first token on a 44K prompt** → normal for a 27B on laptop Metal or
+  dGPU; later turns are fast via the prompt cache.
 - **`unrecognized_model` warning** → informational; `CLAUDE_CODE_MAX_CONTEXT_TOKENS`
   is already pinned to the real window.
 
@@ -296,7 +379,10 @@ OpenAI API and the pi agent both follow instructions correctly.
   repo mirrors (cloud DeepSeek instead of local).
 - Related gists: `04548d5f95a2271c1986182b45017d72` (Claude Code + local Gemma
   via llama.cpp/ROCm + litellm), `76d6773f79500f036f989ae9caaa85f0` (Qwen3.6
-  MTP on RX 9070 XT).
+  MTP on RX 9070 XT), `874b59ad2494cb7e74f84b2e810ec8a3` (Gemma 4 12B Q4_0 on
+  ROCm).
+- `jrell/Qwen3.8-27B-i1-IQ4_XS-GGUF-Smaller` — the 16 GB-VRAM hybrid quant
+  (attention `IQ4_XS` / FFN `IQ3_S`).
 - <https://github.com/ggml-org/llama.cpp>
 - <https://github.com/NVIDIA-NeMo/Switchyard>
 

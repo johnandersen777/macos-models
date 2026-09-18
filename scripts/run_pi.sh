@@ -12,7 +12,7 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LLAMACPP_PORT="${LLAMACPP_PORT:-8080}"
-MODEL_ID="${MODEL_ID:-qwen3.8-27b}"
+MODEL_ID="${MODEL_ID:-ternary-bonsai-2-27b}"
 
 command -v deno >/dev/null || { echo "missing deno — install: curl -fsSL https://deno.land/install.sh | sh"; exit 1; }
 [ -f "$HOME/.pi/agent/models.json" ] || {

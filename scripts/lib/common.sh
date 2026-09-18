@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Shared launcher helpers for scripts/bonsai-pi and scripts/bonsai-claude.
+#
+#   ensure_llamacpp    — start the model server (the PrismML fork's
+#                        llama-server; there is no docker path any more, since
+#                        the ternary kernels only exist in the fork) if it is
+#                        not already healthy on LLAMACPP_PORT.
+#   ensure_switchyard  — start the switchyard gateway if not already running:
+#                        `switchyard serve --inbound both` exposes OpenAI
+#                        (/v1/chat/completions, used by pi) AND Anthropic
+#                        (/v1/messages, used by Claude Code) in front of the
+#                        same llama.cpp server. The route bundle is generated
+#                        at runtime so it always points at the current
+#                        LLAMACPP_PORT.
+#   ensure_pi_gateway  — register a "switchyard" OpenAI provider in
+#                        ~/.pi/agent/models.json so pi routes through the
+#                        gateway like Claude Code does.
+#
+# Env: BACKEND, LLAMACPP_PORT, SWITCHYARD_PORT, ROUTE, STATE_DIR,
+#      LLAMACPP_LOG, SWITCHYARD_LOG, CTX_SIZE, KV_TYPE (passed through to
+#      scripts/run_llamacpp.sh).
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=lib/backend.sh
+. "$REPO_DIR/scripts/lib/backend.sh"
+
+LLAMACPP_PORT="${LLAMACPP_PORT:-8080}"
+SWITCHYARD_PORT="${SWITCHYARD_PORT:-4000}"
+ROUTE="${ROUTE:-ternary-bonsai-2-27b}"
+STATE_DIR="${STATE_DIR:-$REPO_DIR/.state}"
+ROUTES_YAML="$STATE_DIR/routes.yaml"
+SWITCHYARD_LOG="${SWITCHYARD_LOG:-/tmp/switchyard.log}"
+LLAMACPP_LOG="${LLAMACPP_LOG:-/tmp/llamacpp.log}"
+
+# Default to the full 262K window. KV_TYPE (from backend.sh) is what makes it
+# fit: q4_0 KV is ~4 GiB at 262K, where f16 would need 16 GiB.
+export CTX_SIZE="${CTX_SIZE:-262144}"
+
+# Returns 0 when an HTTP server answers 200 on /health.
+health() {
+    timeout 2 bash -c "exec 3<>/dev/tcp/$1/$2 && printf 'GET /health HTTP/1.0\r\n\r\n' >&3 && head -c 40 <&3" 2>/dev/null | grep -q '200 OK'
+}
+
+# Prints the running server's context window (n_ctx) from /props, else "".
+server_ctx() {
+    python3 - "$LLAMACPP_PORT" <<'PY'
+import json, sys, urllib.request
+try:
+    d = json.load(urllib.request.urlopen("http://127.0.0.1:%s/props" % sys.argv[1], timeout=2))
+    g = d.get("default_generation_settings", {})
+    print(g.get("n_ctx", "") or d.get("n_ctx", ""))
+except Exception:
+    pass
+PY
+}
+
+# Start the model server and wait for /health.
+start_llamacpp() {
+    echo "starting llama.cpp (backend=$BACKEND, ctx=$CTX_SIZE, kv=$KV_TYPE) on :$LLAMACPP_PORT ..." >&2
+    "$REPO_DIR/scripts/run_llamacpp.sh" >"$LLAMACPP_LOG" 2>&1 &
+    LLAMACPP_PID=$!
+    # Loading 7 GB and allocating a multi-GB KV cache takes a while; a cold
+    # page cache on a spinning disk is the slow case.
+    for _ in $(seq 1 600); do
+        health 127.0.0.1 "$LLAMACPP_PORT" && { echo "llama.cpp healthy" >&2; return; }
+        if ! kill -0 "$LLAMACPP_PID" 2>/dev/null; then
+            echo "llama.cpp died — see $LLAMACPP_LOG" >&2
+            tail -20 "$LLAMACPP_LOG" >&2 || true
+            exit 1
+        fi
+        sleep 1
+    done
+    echo "llama.cpp did not become healthy on :$LLAMACPP_PORT — see $LLAMACPP_LOG" >&2
+    exit 1
+}
+
+ensure_llamacpp() {
+    if health 127.0.0.1 "$LLAMACPP_PORT"; then
+        # Reuse the running server only if its context window matches what the
+        # launcher needs; a smaller window would silently truncate long agent
+        # sessions. We cannot prove a native server is "ours", so a mismatch is
+        # a hard error rather than a restart.
+        local want have
+        want="${CTX_SIZE:-262144}"
+        have="$(server_ctx)"
+        if [ -n "$have" ] && [ "$have" != "$want" ]; then
+            echo "server on :$LLAMACPP_PORT has ctx $have, but this launcher wants $want" >&2
+            echo "restart it:  kill \$(pgrep -f llama-server) && CTX_SIZE=$want $REPO_DIR/scripts/run_llamacpp.sh" >&2
+            exit 1
+        fi
+        return
+    fi
+    start_llamacpp
+}
+
+ensure_switchyard() {
+    if health 127.0.0.1 "$SWITCHYARD_PORT"; then
+        return
+    fi
+    mkdir -p "$STATE_DIR"
+    cat >"$ROUTES_YAML" <<EOF
+routes:
+  $ROUTE:
+    model: $ROUTE
+    base_url: http://127.0.0.1:$LLAMACPP_PORT/v1
+EOF
+    echo "starting switchyard on :$SWITCHYARD_PORT (openai+anthropic -> $LLAMACPP_PORT) ..." >&2
+    nohup switchyard serve --routing-profiles "$ROUTES_YAML" \
+        --host 127.0.0.1 --port "$SWITCHYARD_PORT" --inbound both \
+        >"$SWITCHYARD_LOG" 2>&1 &
+    echo $! >"$STATE_DIR/switchyard.pid"
+    for _ in $(seq 1 30); do
+        health 127.0.0.1 "$SWITCHYARD_PORT" && { echo "switchyard healthy" >&2; return; }
+        sleep 1
+    done
+    echo "switchyard did not become healthy — see $SWITCHYARD_LOG" >&2
+    exit 1
+}
+
+ensure_pi_gateway() {
+    local PI_AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+    mkdir -p "$PI_AGENT_DIR"
+    python3 - "$PI_AGENT_DIR/models.json" "$SWITCHYARD_PORT" "$ROUTE" <<'PY'
+import json, os, sys
+path, port, route = sys.argv[1:4]
+# compat.supportsDeveloperRole=false: llama.cpp rejects the OpenAI `developer`
+# role that pi otherwise sends for system prompts.
+provider = {
+    "baseUrl": "http://localhost:%s/v1" % port,
+    "api": "openai-completions",
+    "apiKey": "none",
+    "compat": {"supportsDeveloperRole": False},
+    "models": [{"id": route, "contextWindow": 262144, "maxTokens": 32768}],
+}
+data = json.load(open(path)) if os.path.exists(path) else {}
+data.setdefault("providers", {})["switchyard"] = provider
+with open(path, "w") as f:
+    json.dump(data, f, indent=2)
+print("registered pi provider 'switchyard' at :%s (model %s)" % (port, route))
+PY
+}

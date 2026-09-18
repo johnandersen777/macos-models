@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Launch Claude Code against the local Ternary-Bonsai model through the
+# switchyard gateway. Starts the model server (the PrismML fork's llama-server)
+# and the gateway if they are not already running — see scripts/lib/common.sh.
+#
+#   bonsai-claude                    # interactive claude session
+#   bonsai-claude -p "say hi"        # non-interactive
+#
+# Mirrors the env-var pattern in ~/.local/bin/deepseek-claude, but
+# ANTHROPIC_BASE_URL points at our local switchyard instead of a cloud API.
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+REPO_DIR="$(cd "$(dirname "$SELF")/.." && pwd)"
+# shellcheck source=lib/common.sh
+. "$REPO_DIR/scripts/lib/common.sh"
+
+ensure_llamacpp
+ensure_switchyard
+
+export ANTHROPIC_BASE_URL="http://127.0.0.1:${SWITCHYARD_PORT}"
+export ANTHROPIC_API_KEY=""             # local gateway — silences auth warning
+export ANTHROPIC_AUTH_TOKEN="switchyard"  # non-empty = local, skip cloud OAuth
+export ANTHROPIC_MODEL="${ROUTE}"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="${ROUTE}"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="${ROUTE}"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="${ROUTE}"
+export CLAUDE_CODE_SUBAGENT_MODEL="${ROUTE}"
+export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY="1"
+# Claude Code assumes a 200k window for models it does not recognise. Our real
+# window is CTX_SIZE; keep auto-compact inside it (a little under, so a turn
+# never overruns the window mid-request).
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS="${CLAUDE_CODE_MAX_CONTEXT_TOKENS:-$(( CTX_SIZE - 8192 ))}"
+export CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT="1"
+
+exec claude "$@"

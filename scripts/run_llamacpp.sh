@@ -1,53 +1,107 @@
 #!/usr/bin/env bash
-# Serve the cached GGUF with llama.cpp as an OpenAI-compatible endpoint.
+# Serve the cached Ternary-Bonsai GGUF as an OpenAI-compatible endpoint.
 #
 # Claude Code cannot talk to llama.cpp directly (it speaks Anthropic Messages).
 # Switchyard translates for it — this server is the upstream that Switchyard
-# forwards to. Fully offline: model is read from ./models, no network.
+# forwards to. Fully offline: the model is read from ./models, no network.
+#
+# MUST run the PrismML fork of llama.cpp, not a stock build — see the warning
+# in scripts/lib/backend.sh. Override the binary with LLAMACPP_BIN.
 #
 # Env overrides:
-#   MODEL          path to a .gguf (default: the first file in ./models)
-#   LLAMACPP_PORT  port to listen on (default: 8080)
-#   CTX_SIZE       context window in tokens (default: 65536). Claude Code's
-#                  system prompt + tool schemas alone exceed 40K tokens, so
-#                  stay >= 65536. Raise to 131072 if RAM allows.
-#   GPU_OFFLOAD    layers to offload to Metal. "auto" (default) lets
-#                  llama.cpp fit to free device memory — required for the
-#                  15.9 GB Q4_K_M on a 24 GB Mac (999 = all OOMs).
-#   LLAMACPP_EXTRA extra llama-server flags (e.g. "-np 1 --no-warmup")
-#   THINKING       "on" keeps the model's reasoning mode, "off" disables it
-#                  (default: off). Qwen3-family reasoning models burn tokens in
-#                  `reasoning_content` before answering; Claude Code needs the
-#                  actual answer in `content`, so we disable thinking.
+#   MODEL             path to a .gguf (default: the PQ2_0 pack in ./models)
+#   LLAMACPP_BIN      path to the fork's llama-server
+#   LLAMACPP_PORT     port to listen on (default: 8080)
+#   CTX_SIZE          context window in tokens (default: 262144). The model
+#                     supports the full 262K; KV_TYPE is what decides whether
+#                     that actually fits in VRAM.
+#   KV_TYPE           KV cache quantisation (default: q4_0). This is the single
+#                     biggest lever on both VRAM and context length: f16 costs
+#                     64 KiB/token (16 GiB at 262K), q4_0 costs ~16 KiB/token
+#                     (~4 GiB). Requires -fa.
+#   GPU_OFFLOAD        layers to offload (default: 999 = all)
+#   THINKING          "on" keeps the model's reasoning mode (default: on).
+#                     Bonsai is a reasoning model and thinks at `xhigh` effort
+#                     by default; see REASONING_BUDGET to cap it.
+#   REASONING_BUDGET  max thinking tokens (0 = unlimited, default). A few
+#                     thousand keeps long agent turns from spending their whole
+#                     budget on reasoning.
+#   THREADS           CPU threads (default: unset = llama.cpp picks)
+#   LLAMACPP_EXTRA    extra llama-server flags (e.g. "--no-warmup")
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=lib/backend.sh
+. "$REPO_DIR/scripts/lib/backend.sh"
+
+LLAMACPP_BIN="$(resolve_llamacpp_bin)"
+export LLAMACPP_BIN
+
 if [ -z "${MODEL:-}" ]; then
-    # Best quant that fits this machine's 18 GB Metal: UD-Q3_K_XL (12.5 GiB),
-    # else the first GGUF (e.g. the small IQ2_XXS). Q4_K_M (15.9 GiB) is too
-    # big to fully offload on a 24 GB Mac and is not preferred.
-    MODEL="$(ls "$REPO_DIR"/models/*UD-Q3_K_XL*.gguf 2>/dev/null | head -1)"
+    # Default pack for this backend, else any Bonsai GGUF, else any GGUF.
+    MODEL="$(ls "$REPO_DIR"/models/*"$DEFAULT_QUANT"*.gguf 2>/dev/null | head -1)"
+    [ -z "$MODEL" ] && MODEL="$(ls "$REPO_DIR"/models/*Bonsai*.gguf 2>/dev/null | head -1)"
     [ -z "$MODEL" ] && MODEL="$(ls "$REPO_DIR"/models/*.gguf 2>/dev/null | head -1)"
 fi
 PORT="${LLAMACPP_PORT:-8080}"
-CTX_SIZE="${CTX_SIZE:-65536}"
-GPU_OFFLOAD="${GPU_OFFLOAD:-auto}"
-THINKING="${THINKING:-off}"
+CTX_SIZE="${CTX_SIZE:-262144}"
+GPU_OFFLOAD="${GPU_OFFLOAD:-999}"
+KV_TYPE="${KV_TYPE:-q4_0}"
+THINKING="${THINKING:-on}"
+REASONING_BUDGET="${REASONING_BUDGET:-0}"
+THREADS="${THREADS:-}"
 LLAMACPP_EXTRA="${LLAMACPP_EXTRA:-}"
+ALIAS="${MODEL_ALIAS:-ternary-bonsai-2-27b}"
 
-if [ -z "$MODEL" ]; then
+if [ -z "$MODEL" ] || [ ! -f "$MODEL" ]; then
     echo "no .gguf in $REPO_DIR/models — run: uv run --with huggingface_hub python3 scripts/download_model.py" >&2
     exit 1
 fi
 
-echo "llama.cpp serving: $MODEL" >&2
-echo "  host=127.0.0.1 port=$PORT ctx=$CTX_SIZE gpu_layers=$GPU_OFFLOAD thinking=$THINKING alias=qwen3.8-27b" >&2
+echo "backend=$BACKEND  bin=$LLAMACPP_BIN" >&2
+echo "model=$(basename "$MODEL")  port=$PORT  ctx=$CTX_SIZE  kv=$KV_TYPE  gpu_layers=$GPU_OFFLOAD  thinking=$THINKING" >&2
 
-ARGS=(-m "$MODEL" --host 127.0.0.1 --port "$PORT" -c "$CTX_SIZE" -a "qwen3.8-27b" --reasoning "$([ "$THINKING" = "on" ] && echo on || echo off)")
+ARGS=(
+    -m "$MODEL"
+    --host 127.0.0.1
+    --port "$PORT"
+    -c "$CTX_SIZE"
+    -a "$ALIAS"
+    # One slot: -c is the *total* context, so extra slots would split the
+    # 262K window rather than add to it. A single agent needs one slot.
+    -np 1
+    # Offline, single-user server: skip the CORS proxy and built-in tools.
+    --no-agent
+)
+
+# GPU flags (-fa on, -np, device selection) then the layer count.
+# shellcheck disable=SC2206
+[ -n "$LLAMACPP_GPU_ARGS" ] && ARGS+=($LLAMACPP_GPU_ARGS)
 if [ "$GPU_OFFLOAD" != "auto" ]; then
     ARGS+=(-ngl "$GPU_OFFLOAD")
 fi
+
+# Quantised KV is only legal with flash attention, which LLAMACPP_GPU_ARGS
+# already turns on for the GPU backends.
+if [ -n "$KV_TYPE" ] && [ "$KV_TYPE" != "f16" ]; then
+    ARGS+=(-ctk "$KV_TYPE" -ctv "$KV_TYPE")
+fi
+
+# Render the GGUF's embedded chat template (tools, thinking) rather than the
+# built-in one — required for agent use.
+ARGS+=(--jinja)
+
+if [ "$THINKING" = "off" ]; then
+    ARGS+=(--reasoning-budget 0 --chat-template-kwargs '{"enable_thinking":false}')
+elif [ "$REASONING_BUDGET" != "0" ]; then
+    ARGS+=(--reasoning-budget "$REASONING_BUDGET")
+fi
+
+if [ -n "$THREADS" ]; then
+    ARGS+=(-t "$THREADS")
+fi
+
 # shellcheck disable=SC2206
 [ -n "$LLAMACPP_EXTRA" ] && ARGS+=($LLAMACPP_EXTRA)
 
-exec llama-server "${ARGS[@]}"
+exec "$LLAMACPP_BIN" "${ARGS[@]}"

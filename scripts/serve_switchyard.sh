@@ -11,7 +11,7 @@
 #
 # Then in another terminal:
 #     ./qwen-claude
-# or set ANTHROPIC_BASE_URL=http://127.0.0.1:4000 ANTHROPIC_MODEL=qwen3.8-27b
+# or set ANTHROPIC_BASE_URL=http://127.0.0.1:4000 ANTHROPIC_MODEL=ternary-bonsai-2-27b
 # ANTHROPIC_AUTH_TOKEN=switchyard ANTHROPIC_API_KEY="" claude
 set -euo pipefail
 
