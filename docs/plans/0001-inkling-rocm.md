@@ -237,6 +237,10 @@ scripts/inkling-pi        # pi provider api=anthropic-messages, baseUrl :4000
 - Switchyard wraps the Anthropic upstream; no client talks to `:12434` directly.
 - No `--thinking` flag; server effort comes from the patch.
 - pi model config: `reasoning: true`, `contextWindow: 262144`, `maxTokens: 32768`.
+- pi through cocore: `scripts/cocore-pi` (OpenAI chat/completions at
+  `https://cocore.dev/api/v1`, key `.state/cocore-key`). Verified tool call.
+- Known upstream limit: `invoke` inside a thinking block is invalid framing and
+  returns 500; strict parser retained, cocore retries with a neutral system.
 - Falsifier: one real tool-using turn from each client.
 
 ### P5 — Production cutover

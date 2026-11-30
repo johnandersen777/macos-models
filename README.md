@@ -106,6 +106,20 @@ readiness source for either backend. The Inkling measurements above are
 provisional; no settled Inkling benchmark exists yet. See
 [bench/README.md](bench/README.md) and [bench/RESULTS.md](bench/RESULTS.md).
 
+### pi through cocore
+
+`scripts/cocore-pi` points pi at `https://cocore.dev/api/v1` (OpenAI
+chat/completions), model `inkling-2-mini`, through cocore. Verified with a real
+tool call (`bash`: `echo PI_COCORE_OK`). The account key lives at
+`.state/cocore-key` or `COCORE_API_KEY`; mint it with the goat service-auth
+flow and never commit it. Cocore routes back to the local switchyard.
+
+Known upstream limitation: an `invoke` marker inside a **thinking** block is
+invalid Inkling tool framing and returns HTTP 500. The strict parser is kept —
+recovering it could execute a hypothetical call written in reasoning. Cocore
+retries the canary with a neutral system prompt. Invokes inside text remain an
+error.
+
 Everything below this point documents the Bonsai rollback and measurement
 control, not production.
 

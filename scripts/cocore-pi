@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# pi through cocore.dev -> inkling-2-mini (OpenAI chat/completions shape).
+#
+# The key is account-scoped and lives outside git:
+#   .state/cocore-key or COCORE_API_KEY.
+# Mint it with the goat service-auth flow; never commit it.
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+REPO_DIR="$(cd "$(dirname "$SELF")/.." && pwd)"
+# shellcheck source=lib/inkling.sh
+. "$REPO_DIR/scripts/lib/inkling.sh"
+
+command -v deno >/dev/null || { echo "missing deno" >&2; exit 1; }
+ensure_inkspren
+ensure_switchyard_inkling
+
+KEY_FILE="$REPO_DIR/.state/cocore-key"
+COCORE_API_KEY="${COCORE_API_KEY:-$(cat "$KEY_FILE" 2>/dev/null || true)}"
+if [[ -z "$COCORE_API_KEY" ]]; then
+    echo "missing cocore key: $KEY_FILE (or COCORE_API_KEY)" >&2
+    echo "mint with the goat service-auth flow; see README" >&2
+    exit 1
+fi
+
+PI_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+mkdir -p "$PI_DIR"
+python3 - "$PI_DIR/models.json" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+provider = {
+    "baseUrl": "https://cocore.dev/api/v1",
+    "api": "openai-completions",
+    "apiKey": "none",
+    "compat": {"supportsDeveloperRole": False},
+    "models": [{
+        "id": "inkling-2-mini",
+        "reasoning": True,
+        "contextWindow": 262144,
+        "maxTokens": 32768,
+    }],
+}
+data = json.load(open(path)) if os.path.exists(path) else {}
+data.setdefault("providers", {})["cocore"] = provider
+with open(path, "w") as fh:
+    json.dump(data, fh, indent=2)
+PY
+
+PI_VERSION="${PI_VERSION:-0.84.2}"
+THINKING="${PI_THINKING:-medium}"
+
+echo "pi -> cocore.dev -> inkling-2-mini (thinking=$THINKING)" >&2
+exec env PI_OFFLINE=1 \
+    deno run -A "npm:@earendil-works/pi-coding-agent@$PI_VERSION" \
+    --provider cocore --model inkling-2-mini --thinking "$THINKING" \
+    --api-key "$COCORE_API_KEY" "$@"

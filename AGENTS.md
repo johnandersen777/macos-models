@@ -43,6 +43,11 @@ Messages. Bonsai/llama.cpp stays as rollback/control. Plan:
   558 tok/s, decode 14 tok/s, VRAM peak 15.42 GiB, checkpoint 3.98 GB; 33K
   cache replay cold 9.9 s -> 0.49 s. Do not present Bonsai numbers as Inkling
   baselines, or vice versa.
+- pi through cocore is verified: `scripts/cocore-pi -p "Use your bash tool to
+  run: echo PI_COCORE_OK"`. Key is `.state/cocore-key` or `COCORE_API_KEY`.
+- An `invoke` marker inside a **thinking** block is invalid Inkling framing and
+  returns HTTP 500. Strict parser retained; do not recover it. Cocore's neutral
+  system retry avoids the trigger.
 - Inkling and Bonsai cannot share the card. Switch units; never `pkill` a
   process just because it is not the engine you expected.
 
