@@ -13,7 +13,7 @@ BIN="${INKSPREN_BIN:-$REPO_DIR/inkspren/target/release/inkspren}"
 PORT="${INKSPREN_PORT:-12434}"
 MODEL="${INKLING_MODEL:-iq3}"
 CTX_SIZE="${CTX_SIZE:-262144}"
-MAX_TOKENS="${MAX_TOKENS:-16384}"
+MAX_TOKENS="${MAX_TOKENS:-}"
 DRAFTER="${INKLING_DRAFTER:-auto}"
 ACTIVE_REQUESTS="${INKSPREN_ACTIVE_REQUESTS:-1}"
 PARKING_RAM_MIB="${INKSPREN_PARKING_RAM_MIB:-4096}"
@@ -45,7 +45,6 @@ ARGS=(
     serve
     --model "$MODEL"
     --ctx "$CTX_SIZE"
-    --max-tokens "$MAX_TOKENS"
     --profile fast
     --loopcd hidden
     --drafter "$DRAFTER"
@@ -55,11 +54,12 @@ ARGS=(
     --parking-device-after "$PARKING_DEVICE_AFTER"
     --port "$PORT"
 )
+[[ -n "$MAX_TOKENS" ]] && ARGS+=(--max-tokens "$MAX_TOKENS")
 [[ -n "$PARKING_DISK" ]] && ARGS+=(--parking-disk "$PARKING_DISK")
 
 echo "inkspren : $BIN" >&2
 echo "model    : $MODEL  assets: $INK_ASSET_CACHE" >&2
-echo "listen   : 127.0.0.1:$PORT  ctx=$CTX_SIZE  max_tokens=$MAX_TOKENS" >&2
+echo "listen   : 127.0.0.1:$PORT  ctx=$CTX_SIZE  max_tokens=${MAX_TOKENS:-per-request}" >&2
 echo "kv       : auto KV8 + sparse KV4 migration  drafter=$DRAFTER" >&2
 echo "parking  : ram=${PARKING_RAM_MIB}MiB sessions=$PARKING_SESSIONS disk=${PARKING_DISK:-off}" >&2
 

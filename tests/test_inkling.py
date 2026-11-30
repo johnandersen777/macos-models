@@ -441,8 +441,6 @@ DEFAULT_ARGV = [
     "iq3",
     "--ctx",
     "262144",
-    "--max-tokens",
-    "16384",
     "--profile",
     "fast",
     "--loopcd",
@@ -458,7 +456,7 @@ DEFAULT_ARGV = [
     "--parking-device-after",
     "60",
     "--port",
-    "8899",
+    "12434",
 ]
 
 
@@ -540,8 +538,6 @@ def test_launcher_flags_follow_env_overrides(launcher) -> None:
         "iq2",
         "--ctx",
         "32768",
-        "--max-tokens",
-        "2048",
         "--profile",
         "fast",
         "--loopcd",
@@ -558,6 +554,8 @@ def test_launcher_flags_follow_env_overrides(launcher) -> None:
         "10",
         "--port",
         "9123",
+        "--max-tokens",
+        "2048",
         "--parking-disk",
         "/tmp/inkling-parking",
     ]
