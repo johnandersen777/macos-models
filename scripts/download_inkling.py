@@ -36,6 +36,7 @@ import shutil
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -213,7 +214,9 @@ def download(asset: Asset, dest: Path, token: str | None) -> bool:
         have = 0
 
     headers = {"User-Agent": "local-models-inkling-downloader/1"}
-    if token:
+    # Never forward a Hugging Face token to GitHub raw or another host.
+    host = (urllib.parse.urlparse(asset.download_url()).hostname or "").lower()
+    if token and (host == "huggingface.co" or host.endswith(".huggingface.co")):
         headers["Authorization"] = f"Bearer {token}"
     if have:
         headers["Range"] = f"bytes={have}-"
