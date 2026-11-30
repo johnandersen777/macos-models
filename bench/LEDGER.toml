@@ -575,6 +575,73 @@ build = "same-recipe control vs patched, BOTH local gfx1201-only ninja+ccache bu
 date = "2026-09-18"
 
 # ---------------------------------------------------------------------------
+# Inkling 2 Mini (inkspren) -- provisional, single-rep, not settled.
+# ---------------------------------------------------------------------------
+
+[[finding]]
+id = "inkling-sparse-kv4-prefill-vs-dense-kv8"
+status = "provisional"
+verdict = "pending"
+claim_kind = "effect"
+observation = "at 234,682 input tokens, ctx 262144, IQ3: auto KV8 + sparse KV4 prefilled at 801.8 tok/s (292.7 s) and 789.9 tok/s (297.1 s) with decode 39.0 and 33.7 tok/s on two single-rep runs; dense KV8 (--kv8) prefilled at 558.3 tok/s (420.4 s) with decode 14.0 tok/s (127 tokens / 9.073 s), VRAM peak 15.42 GiB and a 3.976 GB checkpoint"
+mechanism = "sparse KV4 lowers KV bytes and depth-path attention work, which is the prefill bottleneck at 234K; dense KV8 keeps an exact KV format and the checkpoint capture that sparse cannot represent. The arms are not a controlled A/B: different servers and runs, parking-ram 2048 vs 6144 MiB, n=1 each, and sparse's capture loss (inkspren/crates/inkspren-gpu/src/cache/paged_prefix.rs:55-58) is part of the mechanism rather than a nuisance."
+workload_class = "inkling-prefill-decode"
+n_per_arm = 1
+why_tempting = "the sparse arm's 801.8 tok/s prefill and 39.0 tok/s decode against dense 558.3 and 14.0 look like a free 1.4-1.5x at the full window, on the same prompt and binary. It is tempting to quote sparse as the full-window configuration and dense as the expensive fallback. But n=1 per arm, different servers/flags/order, no reps and no MDE; and sparse disables checkpoint capture, so the faster cold turn is paid back on every later turn of a real session."
+falsifier = "python3 bench/bench_inkling.py --port 8899 --arms /tmp/inkling-arms-234k.json --reps 2 --stream --outdir /tmp/inkling-ab"
+falsifier_rationale = "Mechanism check: the claim is that KV format, not server state, moves prefill. Running both arms with the SAME parking-ram, alternating order, reps >= 2, and checkpoint-capture status recorded would separate KV format from the parking/run confound; if dense KV8 with parking-ram 2048 approaches 801 tok/s, the sparse-vs-dense story collapses. The arms file must list both labels and the same /tmp/inkling-262k.txt prompt."
+falsifier_parser = "shell"
+replication_cmd = "python3 bench/inkling.py --port 8899 --file /tmp/inkling-262k.txt --max-tokens 128 --reps 1 --label full-240k --json"
+replication_parser = "shell"
+raw_run_ids = []
+doc_evidence = "bench/RESULTS.md (Inkling 2 Mini section), docs/plans/0001-inkling-rocm.md:190 (sparse disables capture), docs/plans/0001-inkling-rocm.md:195 (checkpoint size), bench/inkling.py"
+build = "inkspren/target/release/inkspren sha256 fa7eebec36cd61691d7648bb294704df6848d121d49e2d1325728c2f24de83fa; IQ3 (unsloth/Inkling-2-Mini-GGUF@8078d1, 11663310784 B); serve --model iq3 --ctx 262144 --profile fast --loopcd hidden --drafter auto --active-requests 1 --parking-sessions 1 --parking-device-after 60; sparse arm without --kv8, dense arm with --kv8"
+date = "2026-11-30"
+not_settled_because = "two single-rep runs on different servers with different parking flags, no per-arm reps, CV or MDE; sparse vs dense was never run as an alternating A/B, and the 234K two-turn cache test that would price the capture loss is still running."
+
+[[finding]]
+id = "inkling-prompt-cache-requires-strict-extension"
+status = "provisional"
+verdict = "adopted"
+claim_kind = "effect"
+observation = "dense KV8 at 32,015 input tokens: a cold turn took 9.9 s and a strict-extension second turn took 0.49 s, outcome=ram, restored 32,015 tokens, warm prefill 318 ms; at 234,682 input the same pair took 423.3 s cold and 2.38 s warm (177x), restored 234,682 tokens; re-sending an identical prompt is a miss by design, and appending to the same user message changes the final token so it also misses"
+mechanism = "the prefix cache reuses only when saved.len() < tokens.len() and tokens.starts_with(saved) (inkspren/crates/inkspren-gpu/src/chat/prompt_prefix.rs:3-5). A second turn built as [same user, assistant 'ok', new user] satisfies that; identical repeats and same-user-message appends do not. Sparse KV4 disables checkpoint capture entirely (paged_prefix.rs:55-58), so this result applies only to dense KV8."
+workload_class = "inkling-prompt-cache"
+n_per_arm = 1
+why_tempting = "a conversation that sends the same 32K context twice looks like a cache hit, and an identical repeat is the obvious warm test. It is not: the predicate is strict extension, so the second request must add an assistant turn and a new user turn. The other temptation is to read any short second wall time as a hit without checking outcome/restored counters, or to expect the same behaviour from sparse KV4, which cannot capture at all."
+falsifier = "python3 bench/inkling.py --port 8899 --file /tmp/inkling-32k.txt --max-tokens 32 --reps 2 --label same-prompt-repeat --json"
+falsifier_rationale = "Mechanism check for the 'identical repeats miss' half: the same prompt twice must NOT show a restored-prefix hit or a 0.49 s second turn. If the second identical request comes back warm, the strict-extension predicate is not what gates reuse and this record's mechanism is wrong. The complementary check is bench/inkling_cache.py, whose second turn is a strict extension."
+falsifier_parser = "shell"
+replication_cmd = "python3 bench/inkling_cache.py --port 8899 --file /tmp/inkling-32k.txt --followup 'Name the sky color in one word.' --json"
+replication_parser = "shell"
+raw_run_ids = []
+doc_evidence = "bench/RESULTS.md (Inkling 2 Mini section), bench/inkling_cache.py, docs/plans/0001-inkling-rocm.md:187 (strict-extension predicate), docs/plans/0001-inkling-rocm.md:190 (sparse disables capture)"
+build = "inkspren/target/release/inkspren sha256 fa7eebec36cd61691d7648bb294704df6848d121d49e2d1325728c2f24de83fa; IQ3 (unsloth/Inkling-2-Mini-GGUF@8078d1); serve --model iq3 --ctx 262144 --profile fast --loopcd hidden --drafter auto --active-requests 1 --parking-ram-mib 6144 --parking-sessions 1 --parking-device-after 60 --kv8"
+date = "2026-11-30"
+not_settled_because = "one cold/warm pair at 32K and one at 234K on one server, n=1 each with no reps or MDE; sparse KV4 cannot be tested for reuse because capture is disabled."
+
+[[finding]]
+id = "inkling-234k-fits-under-ctx-cap"
+status = "provisional"
+verdict = "pending"
+claim_kind = "effect"
+observation = "IQ3 loads in 9.0 s and is ready at 14.1 s, 12.24 GiB VRAM idle; after a 234,682-token request VRAM is 13.47 GiB; the 880,000-character prompt tokenises to 234,682 tokens, under ctx 262144; dense KV8 at the same input peaked at 15.42 GiB with a 3.976 GB checkpoint"
+mechanism = "--ctx is a cap, not a preallocation (docs/plans/0001-inkling-rocm.md:51), and serve rejects input >= ctx. Token count, not file size, decides admission: 234,682 < 262,144 fits, while a true 262,144-token input would be rejected. VRAM is weights plus paged KV plus prefill workspace plus parking; dense KV8 capture adds the checkpoint."
+workload_class = "inkling-capacity"
+n_per_arm = 1
+why_tempting = "a file named inkling-262k with 880,000 characters reads as a full 262,144-token window, so it is tempting to label the 234,682-token arm 'full 262K' and compare it directly with Bonsai's 262,144-token numbers. It is 27,462 tokens short, and sending a real 262,144-token input is rejected by the input >= ctx rule; a genuine 262K-token prompt needs a larger --ctx (278528) and still needs generation budget."
+falsifier = "inkspren serve --model iq3 --ctx 234682 --profile fast --loopcd hidden --drafter auto --active-requests 1 --parking-ram-mib 512 --parking-sessions 1 --parking-device-after 60 --port 18103 & sleep 20; python3 bench/inkling.py --port 18103 --file /tmp/inkling-262k.txt --max-tokens 1 --json; kill %1"
+falsifier_rationale = "Mechanism check: the admission rule is input >= ctx, so setting ctx to exactly the measured input token count (234,682) and sending the same file must be rejected. If that request is accepted, the cap is not applied as documented and this record's context caveat is wrong. The server is launched on an isolated port only for this check."
+falsifier_parser = "shell"
+replication_cmd = "python3 bench/inkling.py --port 8899 --file /tmp/inkling-262k.txt --max-tokens 128 --reps 2 --label ctx-cap-check --json"
+replication_parser = "shell"
+raw_run_ids = []
+doc_evidence = "bench/RESULTS.md (Inkling 2 Mini section), docs/plans/0001-inkling-rocm.md:51 (ctx is a cap; input >= ctx rejected), bench/inkling.py"
+build = "inkspren/target/release/inkspren sha256 fa7eebec36cd61691d7648bb294704df6848d121d49e2d1325728c2f24de83fa; IQ3 (unsloth/Inkling-2-Mini-GGUF@8078d1, 11663310784 B); serve --model iq3 --ctx 262144 --profile fast --loopcd hidden --drafter auto --active-requests 1 --parking-ram-mib 2048 --parking-sessions 1 --parking-device-after 60"
+date = "2026-11-30"
+not_settled_because = "load/ready/VRAM are single observations on one binary and one prompt, not reps; the prompt tokenises to 234,682 tokens rather than 262,144. The 234K two-turn cache restore is now measured (423.3 s -> 2.38 s), but still one pair."
+
+# ---------------------------------------------------------------------------
 # The shipped target: pi at the full window.
 # ---------------------------------------------------------------------------
 

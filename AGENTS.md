@@ -1,13 +1,15 @@
 # Agent guide — local models on this box
 
-Routing, not a manual. Goal: **run the `pi` coding agent at the full
-`CTX_SIZE=262144` with reasoning ON, at the highest tok/s achievable**, measured
-by `examples/pi-sdk/bench_pi.ts`. The full window is the point — capping the
-context to buy speed is not a win here, it is a different product. Reasoning-off
-results are controls, never headlines.
+Routing, not a manual. Production is **Inkling 2 Mini via `inkspren serve`** at
+the full `CTX_SIZE=262144` with reasoning ON, serving Claude Code and pi over
+Anthropic Messages. Bonsai/llama.cpp is the disabled rollback and measurement
+control; its `examples/pi-sdk/bench_pi.ts` speed goal applies to that control,
+not the product. The full window is the point — capping the context to buy
+speed is not a win here, it is a different product. Reasoning-off results are
+controls, never headlines.
 
-**For the current product, read the Inkling section next.** The Bonsai material
-below is the rollback and measurement control; it is not the new headline.
+**Read the Inkling section next.** Everything Bonsai below is rollback/control,
+not the product.
 
 ## Inkling / inkspren (current product)
 
@@ -17,10 +19,14 @@ Messages. Bonsai/llama.cpp stays as rollback/control. Plan:
 
 | | |
 |---|---|
-| Unit | `local-models-inkling.service` — installed, enabled, active on `:12434` |
-| Port | `12434` production; `8899` only with `INKSPREN_PORT=8899` |
-| Readiness | `GET /v1/models` contains `inkling-2-mini`; **no `/health`, no `/props`** |
-| Launchers | `scripts/inkling-claude`, `scripts/inkling-pi`, `scripts/run_inkspren.sh` |
+| Gateway unit | `local-models-gateway.service` — switchyard `:4000`, OpenAI + Anthropic inbound |
+| Upstream unit | `local-models-inkling.service` — inkspren on `:12434` |
+| Ports | clients use `4000`; `12434` is the inkspren upstream; `8899` only with `INKSPREN_PORT=8899` |
+| Production env | `INKSPREN_KV8=1`, `INKSPREN_PARKING_RAM_MIB=6144`, `INKSPREN_PARKING_SESSIONS=1`, `CTX_SIZE=262144` |
+| Readiness | gateway `GET :4000/v1/models`; upstream `GET :12434/v1/models` |
+| Cache | strict extension only; identical replay misses; dense KV8 keeps checkpoints, sparse KV4 disables capture |
+| Rollback | `scripts/local-models-use bonsai` exists; drill **waived by user — not verified** |
+| Launchers | `scripts/inkling-claude`, `scripts/inkling-pi` (both `:4000`) |
 | Switch | `scripts/local-models-use inkling|bonsai` (one 16 GB card, one engine) |
 | Status | `./scripts/modelscope status` — engine, model, port, PID, ctx, readiness source |
 
@@ -29,11 +35,14 @@ Messages. Bonsai/llama.cpp stays as rollback/control. Plan:
 - Prompt cache needs a **strict extension**. Identical replay misses. Sparse
   KV4 disables capture; production uses dense KV8 (`INKSPREN_KV8=1`) with
   6 GiB parking and one session.
+- **234K cache replay: 423.3 s cold -> 2.38 s second turn**, restored 234,682
+  tokens (single rep; provisional).
 - The 262K window is real, but `serve` rejects `input >= ctx`; keep the prompt
   **strictly under `CTX_SIZE`**.
-- **No Inkling tok/s number is settled.** `bench/inkling.py` and
-  `bench/bench_inkling.py` have landed but no 262K measurement has run. Do not
-  present Bonsai numbers as Inkling baselines, or vice versa.
+- **Bench is provisional, not settled.** Measured single-run: 234K cold prefill
+  558 tok/s, decode 14 tok/s, VRAM peak 15.42 GiB, checkpoint 3.98 GB; 33K
+  cache replay cold 9.9 s -> 0.49 s. Do not present Bonsai numbers as Inkling
+  baselines, or vice versa.
 - Inkling and Bonsai cannot share the card. Switch units; never `pkill` a
   process just because it is not the engine you expected.
 
@@ -54,7 +63,7 @@ build, check which binary produced it before doubting the number.
 
     ls -l "$(resolve_llamacpp_bin)"        # which one, right now
 
-## Current best configuration (and what it actually achieves)
+## Bonsai control configuration (and what it actually achieves)
 
 `scripts/run_llamacpp.sh` (fork build `b10685` / `7dffb158d`) ships
 `CTX_SIZE=262144`, `KV_TYPE=auto`, `-fa on -ngl 99 -np 1 --jinja
@@ -263,18 +272,21 @@ the process was still alive holding 7 GB of VRAM.
   `inkspren serve` or benchmark unless explicitly asked. `modelscope status` only
   reads `/props` (Bonsai), `/v1/models` (Inkling) or `/health` from a server that
   is already up.
-- **Never kill a `llama-server` or `inkspren serve` before classifying it.**
-  `:12434` is the production port; `:8899` is the Inkling bring-up port and may
-  be another agent's load test. A `--no-warmup` server on 18100-18300 burning
-  CPU is a bench run in flight, possibly another agent's. A naive sweep calls
-  both "stray".
-- 16 GB card, 7.21 GB of weights: two VRAM-allocating processes at once surfaces
-  as an opaque allocation error, not a clear message. `local-models.service` is
-  enabled but often inactive — do not hand-run `run_llamacpp.sh` while it is up.
+- **Never kill a `switchyard`, `llama-server`, or `inkspren serve` before
+  classifying it.** `:4000` is the production switchyard gateway; `:12434` is
+  its inkspren upstream; `:8899` is an opt-in alternate Inkling port
+  (`INKSPREN_PORT=8899`) and may be another agent's load test. A `--no-warmup`
+  server on 18100-18300 burning CPU is a bench run in flight, possibly another
+  agent's. A naive sweep calls both "stray".
+- 16 GB card: Inkling idles at 12.24 GiB; Bonsai weights are 7.21 GB. Two
+  VRAM-allocating processes at once surfaces as an opaque allocation error, not
+  a clear message. `local-models-inkling.service` is production;
+  `local-models.service` (Bonsai) is disabled. Do not hand-run
+  `run_inkspren.sh` or `run_llamacpp.sh` while either unit is up.
 
 ## Where to file hypotheses
 
-- New ranked experiments → `docs/kernels.md:405`; refutations → `bench/RESULTS.md:185`.
+- New ranked experiments → `docs/kernels.md:418`; refutations → `bench/RESULTS.md:185`.
 - Raw runs → `bench/results/run-<ts>.json` (gitignored); findings are cited by
   ledger id from `bench/LEDGER.toml`, generated from run ids. Never hand-write a
   `settled` record: a zero-token or single-rep run is not a measurement.

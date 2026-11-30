@@ -420,14 +420,17 @@ BENCH_BIN=./llama.cpp/build/bin/llama-server \
 Ranked by (expected gain x probability) / effort. Sources are worth reading
 before re-deriving any of this.
 
-**Inkling 2 Mini — parallel backend, separate measurement budget.** Land
-`patches/0001-inkling-serve-client-compat.patch` (field allowlist and
-`Request.effort` mapping) so real Claude Code and pi bodies stop 400ing, then
-measure KV8/KV4 VRAM and wall-clock tok/s at `--ctx 262144` with the pending
-`bench/bench_inkling.py`. No Inkling tok/s number is settled. Readiness is
-`/v1/models` id `inkling-2-mini`, not `/props`; quantised KV uses `run`, while
-`bench` is FP16-only at <=131072. Do not read Bonsai kernel gains as an Inkling
-baseline.
+**Inkling 2 Mini — live production backend.** The compatibility patch landed
+(field allowlist and `Request.effort` mapping; compat fork
+`johnandersen777/inkspren:inkling-rocm` `7958c3b`), and real Claude Code and pi
+turns pass. Dense KV8 (`INKSPREN_KV8=1`) is production: sparse KV4 is faster
+cold but **disables checkpoint capture**, so it loses the prompt cache.
+Measured single-run at 234K (not a controlled A/B): 558 tok/s cold prefill,
+14 tok/s decode, 15.42 GiB VRAM peak, 3.98 GB checkpoint; 33K cache replay was
+9.9 s cold -> 0.49 s. The 234K cache **restore** test is pending and no Inkling tok/s number
+is settled. Readiness is `/v1/models` id `inkling-2-mini`, not `/props`;
+quantised KV uses `run`, while `bench` is FP16-only at <=131072. Do not read
+Bonsai kernel gains as an Inkling baseline.
 
 **Read `docs/decode-budget.md` first.** It re-derives the decode budget from
 the traces already on disk and corrects two premises this list used to rest on:

@@ -77,20 +77,30 @@ dspark pack" claim is obsolete. The `ngram-*` types remain the default for
 copy-heavy edits and need no drafter — they draft from repeated n-grams already
 in the context, which suits code editing.
 
-## Inkling 2 Mini — harness pending
+## Inkling 2 Mini — separate harnesses
 
-**No Inkling tok/s number is settled.** The wall-clock harness named in
-`docs/plans/0001-inkling-rocm.md` P6 has not landed (committed) yet:
+Inkling is served by `inkspren serve` (Anthropic Messages), not llama.cpp, so
+`bench.py`/`configs.py` do not apply: the flags and the `/props` timings block
+are llama.cpp-only. Readiness is `GET /v1/models` with id `inkling-2-mini`;
+there is no `/health` or `/props`.
 
-| Planned file | Purpose |
+| Tool | Measures |
 |---|---|
-| `bench/inkling.py` | Anthropic Messages client: wall clock, SSE TTFT, usage tokens |
-| `bench/bench_inkling.py` | reps >=2 with CV/MDE, context curve, `run-*.json` |
-| `bench/inkling_configs.py` | pinned ctx/KV/drafter arms |
+| `bench/inkling.py` | one Messages request: wall clock, SSE TTFT, usage tokens, and server identity (cmdline + binary sha256). Reasoning on by default (`thinking.enabled` -> medium); a zero-output run raises instead of recording 0 tok/s |
+| `bench/bench_inkling.py` | labelled arms against one already-running server, `--reps >= 2`, CV/MDE, one JSON per arm. It never starts, stops or probes the server |
+| `bench/inkling_cache.py` | one cold turn, then a strict-extension second turn, to show prefix reuse |
 
-Until they land, do not point `bench.py`/`configs.py` at inkspren: the flags and
-the `/props` timings block are llama.cpp-only. Differences the harness must
-carry: readiness is `/v1/models` id `inkling-2-mini` (no `/health` or `/props`);
-`run` is for KV8/KV4 full-window, `bench` is FP16-only at <=131072; wall clock
-includes HTTP. Record binary sha256, flags, KV tier, drafter, prompt tokens and
-VRAM peak with every arm.
+```bash
+python3 bench/inkling.py --port 8899 --file /tmp/inkling-262k.txt --max-tokens 128 --stream --json --label full-240k
+python3 bench/bench_inkling.py --port 8899 --arms arms.json --reps 2 --stream
+python3 bench/inkling_cache.py --port 8899 --file /tmp/inkling-262k.txt
+```
+
+**The 262K input must be under `--ctx`.** `--ctx` is a cap, not a
+preallocation, and serve rejects `input >= ctx`. The 880,000-character "262K"
+prompt tokenises to 234,682 tokens, which is why it fits `--ctx 262144`; sending
+a literal 262,144-token input is rejected, and a true 262K-token prompt needs
+`--ctx 278528` (the plan's input-only window). Quantised KV: `--kv8` is
+dense KV8 and keeps checkpoint capture; sparse KV4 disables it. `bench` is
+FP16-only at <=131072, so use `run` for quantised full-window work. Record
+binary sha256, serve flags, KV tier, prompt tokens and VRAM peak with every arm.

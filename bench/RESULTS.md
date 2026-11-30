@@ -7,8 +7,9 @@ PrismML fork build `b10685` / commit `7dffb158d`, Ternary-Bonsai-2-27B `PQ2_0`
 PP = prompt processing, TG = token generation, both from llama-server's own
 `timings` block, so HTTP and client overhead are excluded. Raw runs and
 per-config server logs are in `bench/results/` (gitignored); this file is the
-curated summary. All runs used `bench.py`; reproduce any row with the command
-shown in `bench/README.md`.
+curated summary. Bonsai rows used `bench.py`; Inkling rows used `bench/inkling.py`
+and `bench/inkling_cache.py`. Reproduce any row with the command shown in
+`bench/README.md`.
 
 ## Headline
 
@@ -21,15 +22,49 @@ shown in `bench/README.md`.
 | Decode, 32K context | 25.1 tok/s (q4_0 KV) / **41.4** (f16 KV, <=64K) |
 | Decode, copy-heavy code edit | **147 tok/s** with ngram speculation (202.7 at `size_n=6`, thinking off; ~90-95 thinking on) |
 
-## Inkling 2 Mini — pending, no settled number
+## Inkling 2 Mini — single-rep, provisional
 
-This file remains Bonsai/llama.cpp measurements. Inkling 2 Mini (`inkspren
-serve`, Anthropic Messages) has **no settled tok/s number**: the wall-clock
-harness (`bench/inkling.py`, `bench/bench_inkling.py`,
-`bench/inkling_configs.py`) is planned in `docs/plans/0001-inkling-rocm.md` P6
-and has not landed. Do not quote a Bonsai row as an Inkling baseline.
-Readiness is `/v1/models` id `inkling-2-mini` (no `/health` or `/props`);
-quantised-KV arms use `run` (KV8/KV4), not `bench` (FP16-only at <=131072).
+Inkling 2 Mini on `inkspren serve` (Anthropic Messages), IQ3, ROCm, binary
+sha256 `fa7eebec...`, `--ctx 262144`. **Every number in this section is one rep
+and provisional; none is an A/B with reps or an MDE.** Wall clock comes from
+`bench/inkling.py` and includes HTTP, prefill and reasoning. Labels (`full-240k`,
+`kv8-cold`) are the harness `--label` values and match the JSON in
+`bench/results/` (gitignored).
+
+Load: ROCm load 9.0 s, ready 14.1 s, 12.24 GiB VRAM idle, 13.47 GiB after a
+234,682-token request.
+
+| Mode | Label | Input tokens | Prefill | Decode | VRAM peak | Checkpoint |
+|---|---|---:|---:|---:|---:|---|
+| auto KV8 + sparse KV4 | `full-240k` | 234,682 | 292.7 s (801.8 tok/s) | 39.0 tok/s | — | none (sparse disables capture) |
+| auto KV8 + sparse KV4 | `warm-240k` (identical repeat) | 234,682 | 297.1 s (789.9 tok/s) | 33.7 tok/s | — | none |
+| dense KV8 (`--kv8`) | `kv8-cold` | 234,682 | 420.4 s (558.3 tok/s) | 14.0 tok/s (127 tok / 9.073 s) | 15.42 GiB | 3.976 GB |
+| dense KV8, two-turn cache | — | 32,015 | cold 9.9 s; warm prefill 318 ms | warm turn 0.49 s | — | restored 32,015 tokens, `outcome=ram` |
+| dense KV8, two-turn cache | `cache-234k` | 234,682 | cold 423.3 s (556.7 tok/s) | **warm turn 2.38 s** (177×) | 15.42 GiB | restored 234,682 tokens, `outcome=ram` |
+
+Sparse-vs-dense is **not a settled A/B**: the arms are different servers and
+runs (parking RAM 2048 vs 6144 MiB), n=1 each, with no reps, CV or MDE, and
+sparse disables checkpoint capture. Do not quote a percentage from this table.
+
+Cache semantics (`bench/inkling_cache.py`): a hit needs a **strict extension** —
+the saved tokens must be a strict prefix of the new tokens, so the second
+request is the same user message, then an assistant turn, then a new user turn.
+An identical repeat is a miss by design, and appending text to the same user
+message changes the final token and also misses. Sparse KV4 disables checkpoint
+capture entirely; dense KV8 keeps it. The 234K strict-extension pair restores
+234,682 tokens in a 2.38 s second turn after a 423.3 s cold turn — single rep,
+provisional.
+
+The "262K" prompt is 880,000 characters and tokenises to 234,682 tokens, not
+262,144. `--ctx` is a cap and serve rejects `input >= ctx`; budget generation
+inside the same cap. A true 262,144-token prompt needs `--ctx 278528`.
+
+Bonsai controls, not comparable: 196.8 tok/s prefill and 11.97 tok/s decode at
+262,144 tokens.
+
+One artefact: the `full-240k` JSON's `decode_tok_per_s` reads 472.49 tok/s
+because the SSE stream delivered its first delta at 295.67 s of a 295.94 s wall.
+That is buffering, not a rate; use the table's decode.
 
 ## ngram speculative decoding is the biggest lever, and it is free
 

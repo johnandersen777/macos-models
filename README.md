@@ -1,16 +1,16 @@
 # local-models
 
-Run **prism-ml/Ternary-Bonsai-2-27B** locally, fully offline, at the **full
-262,144-token context window**, and drive the pi coding agent (or Claude Code)
-against it.
+Run the **production Inkling 2 Mini** backend locally at the **full
+262,144-token context window**, and drive Claude Code or the pi coding agent
+against it. Bonsai/llama.cpp is the disabled rollback and measurement control.
 
-This repo exists to hold one hard-won configuration: a 27B-class reasoning
-model quantised to ~2 bits, running entirely on a 16 GB consumer GPU, with the
-whole 262K window live. The interesting parts are all in the constraints —
-which llama.cpp you are allowed to use, how the KV cache fits, and what the
-prompt cache does for a coding agent.
+The product is an agent backend on one 16 GB consumer GPU, with the whole 262K
+window live and a checkpointable prompt cache. The interesting parts are the
+constraints — dense KV8 keeps checkpoints, sparse KV4 does not, and the cache
+only reuses a strict extension of the previous prompt.
 
-Measured on this box (AMD RX 9070 XT, 16 GB, ROCm 7.2.1):
+Bonsai control (rollback), measured on this box (AMD RX 9070 XT, 16 GB, ROCm
+7.2.1):
 
 | | |
 |---|---|
@@ -30,31 +30,48 @@ per turn unless the cache serves it. Full curve and reasoning:
 
 ## Architecture
 
+Production clients use the Switchyard gateway on `:4000`; inkspren is the
+Anthropic-native upstream on `:12434`. Both Anthropic Messages and OpenAI Chat
+Completions inbound are accepted and translated to inkspren.
+
 ```
 Claude Code ──(Anthropic /v1/messages)──┐
-                                        ├──> Switchyard ──(OpenAI)──> llama.cpp ──> GGUF
-pi agent ─────(OpenAI /v1/chat/completions)┘        :4000            :12434
+                                        ├──> Switchyard ──(Anthropic)──> inkspren ──> IQ3
+pi agent ─────(Anthropic or OpenAI)─────┘        :4000                    :12434
 ```
 
-Claude Code speaks the Anthropic Messages API; llama.cpp serves OpenAI. The
-Switchyard gateway (`--inbound both`) translates between them, so a single
-model server backs both agents.
+Bonsai rollback keeps its own Switchyard route to llama.cpp. One gateway on
+`:4000` at a time; `scripts/local-models-use` switches the units.
 
-## Inkling 2 Mini (inkspren backend)
+## Inkling 2 Mini (production)
 
-The production backend — Anthropic Messages natively, no switchyard.
+Production backend — Anthropic-native upstream, served through Switchyard.
+Bonsai is the disabled rollback and measurement control.
 Plan and decisions: [docs/plans/0001-inkling-rocm.md](docs/plans/0001-inkling-rocm.md).
-Bonsai/llama.cpp below stays as the rollback and measurement control.
 
 | | |
 |---|---|
-| Engine | `inkspren serve` (`inkspren/target/release/inkspren`) |
-| Model id | `inkling-2-mini` |
-| Port | `12434` production; `8899` only with `INKSPREN_PORT=8899` |
-| Readiness | `GET /v1/models` lists `inkling-2-mini` — there is **no `/health` or `/props`** |
-| API | Anthropic Messages `/v1/messages` |
-| KV / cache | `INKSPREN_KV8=1`: dense KV8, checkpointable; sparse KV4 is faster cold but disables prompt cache |
+| Gateway unit | `local-models-gateway.service` — switchyard `:4000`, OpenAI + Anthropic inbound |
+| Upstream unit | `local-models-inkling.service` — inkspren on `:12434` |
+| Model id | `inkling-2-mini` (both the inbound route and upstream model) |
+| Readiness | gateway `GET :4000/v1/models`; upstream `GET :12434/v1/models` |
+| API | Anthropic `/v1/messages` and OpenAI `/v1/chat/completions` at the gateway |
+| Production env | `INKSPREN_KV8=1`, `INKSPREN_PARKING_RAM_MIB=6144`, `INKSPREN_PARKING_SESSIONS=1`, `CTX_SIZE=262144` |
+| KV / cache | dense KV8, checkpointable; sparse KV4 is faster cold but **disables checkpoint capture** |
+| Cache reuse | requires a **strict extension**: append a new turn; replaying an identical prompt misses by design |
 | Window | `CTX_SIZE=262144`; `serve` rejects `input >= ctx`, so the prompt must be **strictly smaller than ctx** |
+| Rollback | `scripts/local-models-use bonsai` path exists, but the drill was **waived by the user — not verified** |
+
+Measured, provisional (not a settled benchmark):
+
+| | |
+|---|---|
+| 234K cold prefill | 558 tok/s |
+| 234K decode | 14 tok/s |
+| 234K VRAM peak | 15.42 GiB |
+| 234K checkpoint | 3.98 GB |
+| 33K cache replay | cold 9.9 s → second turn 0.49 s, restored 32,015 tokens |
+| **234K cache replay** | cold 423.3 s → **2.38 s**, restored 234,682 tokens, 177× |
 
 Build and fetch once:
 
@@ -66,26 +83,31 @@ scripts/build_inkspren.sh                # applies patches/, native ROCm build
 Launch and probe:
 
 ```bash
-scripts/run_inkspren.sh                  # server only, :12434, ctx 262144
-scripts/inkling_ready.sh 12434 600       # poll /v1/models; INKLING_SMOKE=1 adds a 1-token request
-scripts/inkling-claude                   # Claude Code -> :12434, model inkling-2-mini
-scripts/inkling-pi "explain this repo"   # pi -> :12434, model inkling-2-mini
+scripts/run_inkspren.sh                  # upstream only, :12434, ctx 262144
+scripts/run_switchyard_inkling.sh        # gateway :4000 -> :12434
+scripts/inkling_ready.sh 4000 600        # gateway /v1/models; INKLING_SMOKE=1 adds a token
+scripts/inkling-claude                   # Claude Code -> :4000, model inkling-2-mini
+scripts/inkling-pi "explain this repo"   # pi -> :4000, model inkling-2-mini
 ```
 
-Production switch (both units installed; one 16 GB card means one engine at a time):
+Production switch (all units installed; one 16 GB card means one engine at a time):
 
 ```bash
 scripts/install_inkling_units.sh         # units + SELinux bin_t labels (re-run after edits)
-scripts/local-models-use inkling         # disables Bonsai, enables inkspren on :12434
-scripts/local-models-use bonsai          # rollback
+scripts/local-models-use inkling         # Bonsai off; inkspren :12434 + gateway :4000
+scripts/local-models-use bonsai          # rollback path; drill waived, not verified
 ```
 
 Editing `run_inkspren.sh` or `inkling_ready.sh` recreates it with `user_home_t`;
 systemd then fails `203/EXEC`. `install_inkling_units.sh` restores the label.
 
 `./scripts/modelscope status` reports engine, model, port, PID, ctx and
-readiness source for either backend. No Inkling tok/s number is settled yet;
-see [bench/README.md](bench/README.md) and [bench/RESULTS.md](bench/RESULTS.md).
+readiness source for either backend. The Inkling measurements above are
+provisional; no settled Inkling benchmark exists yet. See
+[bench/README.md](bench/README.md) and [bench/RESULTS.md](bench/RESULTS.md).
+
+Everything below this point documents the Bonsai rollback and measurement
+control, not production.
 
 ## The one thing that will waste your afternoon
 
