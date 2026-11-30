@@ -97,7 +97,7 @@ index 2569dc1..7ff5618 100644
                  cache_marks: vec![],
              };
 diff --git a/crates/inkspren-serve/src/lib.rs b/crates/inkspren-serve/src/lib.rs
-index 263880a..36cbf9d 100644
+index 263880a..b62a052 100644
 --- a/crates/inkspren-serve/src/lib.rs
 +++ b/crates/inkspren-serve/src/lib.rs
 @@ -82,6 +82,8 @@ pub struct Request {
@@ -246,7 +246,19 @@ index 263880a..36cbf9d 100644
  fn text(
      value: &Value,
      field: &str,
-@@ -1616,7 +1703,6 @@ mod tests {
+@@ -1591,11 +1678,6 @@ mod tests {
+             ("max_tokens", json!("3"), "max_tokens"),
+             ("system", json!(null), "system"),
+             ("messages", json!([]), "messages"),
+-            (
+-                "messages",
+-                json!([{"role":"system","content":"hi"}]),
+-                "role",
+-            ),
+             (
+                 "messages",
+                 json!([{"role":"user","content":[{"type":"image"}]}]),
+@@ -1616,7 +1698,6 @@ mod tests {
                  json!({"type":"tool", "name":"lookup"}),
                  "only automatic tool choice",
              ),
@@ -254,7 +266,7 @@ index 263880a..36cbf9d 100644
              ("stream", json!("false"), "boolean"),
          ] {
              let mut body = valid_body();
-@@ -1660,6 +1746,55 @@ mod tests {
+@@ -1660,6 +1741,55 @@ mod tests {
          assert!(worker.try_recv().is_err());
      }
  
@@ -310,7 +322,7 @@ index 263880a..36cbf9d 100644
      #[test]
      fn media_does_not_raise_the_text_budget() {
          let mut body = valid_body();
-@@ -2085,6 +2220,7 @@ mod tests {
+@@ -2085,6 +2215,7 @@ mod tests {
              tools: Vec::new(),
              max_tokens: 1,
              sampling: Sampling { temp: 1.0, top_k: 64, top_p: 0.95 },
@@ -319,7 +331,7 @@ index 263880a..36cbf9d 100644
              cache_marks: Vec::new(),
          };
 diff --git a/crates/inkspren-serve/src/tools.rs b/crates/inkspren-serve/src/tools.rs
-index f8d0264..ea44d4f 100644
+index f8d0264..d27345e 100644
 --- a/crates/inkspren-serve/src/tools.rs
 +++ b/crates/inkspren-serve/src/tools.rs
 @@ -51,7 +51,7 @@ pub(super) fn decode_tools(
@@ -342,7 +354,20 @@ index f8d0264..ea44d4f 100644
          ],
          field,
      )?;
-@@ -330,6 +334,16 @@ fn decode_assistant<'a>(
+@@ -155,7 +159,11 @@ fn decode_turns(
+         let field = format!("{field}.content");
+         let turn = turns.len();
+         match role {
+-            Some("user") if pending.is_empty() => {
++            // Claude Code injects hook/session reminders as role:"system" inside
++            // messages, even though Anthropic Messages normally allows only
++            // user/assistant. Keep their position and carry the text as a user
++            // turn rather than dropping the instructions.
++            Some("user" | "system") if pending.is_empty() => {
+                 turns.push(decode_user(content, &field, turn, marks)?)
+             }
+             Some("user") => decode_results(content, &field, &mut pending, &mut turns, marks)?,
+@@ -330,6 +338,16 @@ fn decode_assistant<'a>(
                      input: input.clone(),
                  });
              }
@@ -359,7 +384,7 @@ index f8d0264..ea44d4f 100644
              kind => {
                  return Err(ApiError::invalid(format!(
                      "{field}: assistant content type {kind:?} is not supported"
-@@ -627,8 +641,6 @@ mod tests {
+@@ -627,8 +645,6 @@ mod tests {
              json!([{"name":"lookup", "input_schema":[]}]),
              json!([{"name":"lookup", "input_schema":{"type":"array"}}]),
              json!([{"name":"lookup", "type":"web_search_20250305", "input_schema":{"type":"object"}}]),
@@ -368,7 +393,7 @@ index f8d0264..ea44d4f 100644
          ] {
              invalid(json!({"tools": tools, "messages":[user(json!("hi"))]}));
          }
-@@ -638,12 +650,32 @@ mod tests {
+@@ -638,12 +654,44 @@ mod tests {
              json!({"type":"tool", "name":"lookup"}),
              json!({"type":"any"}),
              json!({"type":"none"}),
@@ -379,8 +404,20 @@ index f8d0264..ea44d4f 100644
      }
  
 +    #[test]
-+    fn accepts_client_tool_decorations_and_parallel_disable() {
-+        let decorated = json!([{
++    fn accepts_claude_code_system_role_messages() {
++        let (_, turns) = parse(json!({
++            "messages": [
++                user(json!("first")),
++                {"role": "system", "content": [{"type": "text", "text": "hook"}]},
++                user(json!("third"))
++            ]
++        }))
++        .expect("system role is accepted");
++        assert_eq!(turns.len(), 3);
++    }
++
++    #[test]
++    fn accepts_client_tool_decorations_and_parallel_disable() {        let decorated = json!([{
 +            "name": "lookup",
 +            "description": "Look up a place",
 +            "input_schema": {"type": "object"},
