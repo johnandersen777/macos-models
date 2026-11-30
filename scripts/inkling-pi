@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Run pi against inkspren's native Anthropic Messages endpoint.
+#
+#   inkling-pi "explain this repo"
+#   inkling-pi -p "list files"
+#
+# pi is pinned because the repo previously floated whatever version deno
+# resolved, which makes benchmark comparisons non-reproducible.
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+REPO_DIR="$(cd "$(dirname "$SELF")/.." && pwd)"
+# shellcheck source=lib/inkling.sh
+. "$REPO_DIR/scripts/lib/inkling.sh"
+
+command -v deno >/dev/null || { echo "missing deno" >&2; exit 1; }
+ensure_inkspren
+ensure_pi_provider
+
+PI_VERSION="${PI_VERSION:-0.84.2}"
+THINKING="${PI_THINKING:-medium}"
+
+echo "pi -> inkspren :$INKSPREN_PORT (inkling-2-mini, thinking=$THINKING)" >&2
+exec env PI_OFFLINE=1 \
+    deno run -A "npm:@earendil-works/pi-coding-agent@$PI_VERSION" \
+    --provider inkspren --model inkling-2-mini --thinking "$THINKING" "$@"

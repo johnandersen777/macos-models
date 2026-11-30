@@ -1,0 +1,47 @@
+# inkspren Inkling 2 Mini Messages API — systemd unit.
+#
+# Install (as root or with sudo):
+#   sudo install -m 644 scripts/systemd/local-models-inkling.service /etc/systemd/system/
+#   # SELinux is Enforcing and these launchers live under /home (user_home_t),
+#   # which init_t cannot exec. Persist the label:
+#   sudo semanage fcontext -a -t bin_t ".../local-models/scripts/run_inkspren.sh"
+#   sudo semanage fcontext -a -t bin_t ".../local-models/scripts/inkling_ready.sh"
+#   sudo restorecon -v ".../local-models/scripts/run_inkspren.sh" ".../local-models/scripts/inkling_ready.sh"
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now local-models-inkling
+#
+# Switch with scripts/local-models-use. Bonsai and Inkling cannot run together
+# on the 16 GB card; both units declare Conflicts=.
+#
+# Port 12434 is the production port. Bring-up uses 8899 until cutover.
+
+[Unit]
+Description=inkspren Inkling 2 Mini Messages API (ROCm, 262K ctx)
+After=network-online.target
+Wants=network-online.target
+Conflicts=local-models.service
+
+[Service]
+Type=simple
+User=johnandersen777
+Group=johnandersen777
+WorkingDirectory=/home/johnandersen777/src/johnandersen777/local-models
+SELinuxContext=system_u:system_r:unconfined_service_t:s0
+Environment=HOME=/home/johnandersen777
+Environment=XDG_CACHE_HOME=/home/johnandersen777/.cache
+Environment=INK_ASSET_CACHE=/home/johnandersen777/src/johnandersen777/local-models/models/inkling-2-mini/assets
+Environment=INK_OFFLINE=1
+Environment=LD_LIBRARY_PATH=/opt/rocm/lib
+Environment=INKSPREN_PORT=12434
+Environment=CTX_SIZE=262144
+Environment=MAX_TOKENS=16384
+ExecStart=/home/johnandersen777/src/johnandersen777/local-models/scripts/run_inkspren.sh
+ExecStartPost=/home/johnandersen777/src/johnandersen777/local-models/scripts/inkling_ready.sh 12434 900
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=900
+TimeoutStopSec=60
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

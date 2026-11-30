@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Switch the single 16 GB GPU between the Bonsai llama.cpp service and the
+# inkspren Inkling service. Refuses to start the target if a foreign process
+# still owns the production port.
+#
+#   scripts/local-models-use inkling
+#   scripts/local-models-use bonsai
+#
+# Requires an installed unit (see scripts/systemd/*.service) and sudo.
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+REPO_DIR="$(cd "$(dirname "$SELF")/.." && pwd)"
+TARGET="${1:-}"
+PORT=12434
+BONSAI=local-models.service
+INKLING=local-models-inkling.service
+
+case "$TARGET" in
+    inkling|bonsai) ;;
+    *) echo "usage: $0 inkling|bonsai" >&2; exit 2 ;;
+esac
+
+SUDO="${SUDO:-sudo}"
+systemctl cat "$BONSAI" >/dev/null 2>&1 || { echo "missing unit: $BONSAI" >&2; exit 1; }
+systemctl cat "$INKLING" >/dev/null 2>&1 || { echo "missing unit: $INKLING" >&2; exit 1; }
+
+if [[ "$TARGET" == "inkling" ]]; then
+    if systemctl is-active --quiet "$INKLING"; then
+        echo "already active: $INKLING" >&2
+        exit 0
+    fi
+    "$SUDO" systemctl disable --now "$BONSAI" 2>/dev/null || true
+else
+    if systemctl is-active --quiet "$BONSAI"; then
+        echo "already active: $BONSAI" >&2
+        exit 0
+    fi
+    "$SUDO" systemctl disable --now "$INKLING" 2>/dev/null || true
+fi
+
+# The old process must be gone before the new one allocates 13+ GiB of VRAM.
+if curl -fsS --max-time 2 "http://127.0.0.1:$PORT/props" >/dev/null 2>&1; then
+    echo "port $PORT still answers /props after stopping the unit; a foreign" >&2
+    echo "llama-server owns it. Stop that process first." >&2
+    exit 1
+fi
+
+if [[ "$TARGET" == "inkling" ]]; then
+    "$SUDO" systemctl enable --now "$INKLING"
+    "$REPO_DIR/scripts/inkling_ready.sh" "$PORT" 900
+    echo "active: inkling-2-mini on :$PORT" >&2
+else
+    "$SUDO" systemctl enable --now "$BONSAI"
+    for _ in $(seq 1 900); do
+        curl -fsS --max-time 2 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break
+        sleep 1
+    done
+    curl -fsS --max-time 2 "http://127.0.0.1:$PORT/health" >/dev/null || {
+        echo "bonsai did not become healthy; see journalctl -u $BONSAI" >&2
+        exit 1
+    }
+    echo "active: ternary-bonsai-2-27b on :$PORT" >&2
+fi

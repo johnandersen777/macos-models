@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Launch Claude Code against inkspren's native Anthropic Messages endpoint.
+# No switchyard: inkspren speaks the same protocol.
+#
+#   inkling-claude                 # interactive
+#   inkling-claude -p "say hi"     # non-interactive
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+REPO_DIR="$(cd "$(dirname "$SELF")/.." && pwd)"
+# shellcheck source=lib/inkling.sh
+. "$REPO_DIR/scripts/lib/inkling.sh"
+
+command -v claude >/dev/null || { echo "claude not found on PATH" >&2; exit 1; }
+ensure_inkspren
+
+MODEL="inkling-2-mini"
+CTX="${CTX_SIZE:-262144}"
+
+export ANTHROPIC_BASE_URL="http://127.0.0.1:$INKSPREN_PORT"
+export ANTHROPIC_API_KEY=""
+export ANTHROPIC_AUTH_TOKEN="local"
+export ANTHROPIC_MODEL="$MODEL"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="$MODEL"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL"
+export CLAUDE_CODE_SUBAGENT_MODEL="$MODEL"
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS="${CLAUDE_CODE_MAX_CONTEXT_TOKENS:-$(( CTX - 8192 ))}"
+export CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT="1"
+# Inkspren accepts low/medium/high/xhigh/max and maps them onto its own effort.
+export CLAUDE_CODE_EFFORT_LEVEL="${CLAUDE_CODE_EFFORT_LEVEL:-medium}"
+
+exec claude "$@"

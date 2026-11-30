@@ -26,6 +26,7 @@
 Description=Ternary-Bonsai-2-27B llama.cpp server (local fork build, ROCm, 262K ctx)
 After=network-online.target
 Wants=network-online.target
+Conflicts=local-models-inkling.service
 
 [Service]
 Type=simple
