@@ -3,8 +3,10 @@
 **Status:** production · **Cutover:** 2026-11-29 · **Date:** 2026-11-30 · **Branch:** `inkling-rocm`
 
 **Repos:** parent `johnandersen777/macos-models`; submodule `inkspren` pin `1d3c23b`
-(upstream `orual/inkspren`). Parent repo owns all integration scripts, patches,
-tests, docs, and measurements. Submodule stays pinned unless a patch lands upstream.
+(upstream `orual/inkspren`). Client-compat changes live on
+`johnandersen777/inkspren:inkling-rocm` (`7958c3b`); the parent build applies
+`patches/0001-inkling-serve-client-compat.patch`, which mirrors that commit.
+Parent repo owns all integration scripts, patches, tests, docs, and measurements.
 
 ## 1. Goal
 

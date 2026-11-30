@@ -85,10 +85,41 @@ index 37a202b..c590b2d 100644
          let protocol = Protocol {
              system: 10,
 diff --git a/crates/inkspren-gpu/src/serve/prefix.rs b/crates/inkspren-gpu/src/serve/prefix.rs
-index 2569dc1..7ff5618 100644
+index 2569dc1..1000f1c 100644
 --- a/crates/inkspren-gpu/src/serve/prefix.rs
 +++ b/crates/inkspren-gpu/src/serve/prefix.rs
-@@ -827,6 +827,7 @@ mod tests {
+@@ -190,6 +190,7 @@ pub(super) fn turn(
+     let mode = engine.guidance();
+     let patch_cache_key = engine.device.patch_cache_key();
+     let hint_bytes = hint.as_ref().map_or(0, PrefixScope::bytes);
++    let debug = std::env::var_os("INK_PREFIX_DEBUG").is_some();
+     let score = |saved_hint: &Option<PrefixScope>, meta: &Metadata| {
+         let compatible = mode == meta.mode
+             && patch_cache_key == meta.patch_cache_key
+@@ -197,6 +198,22 @@ pub(super) fn turn(
+             && meta.tool_start.is_none()
+             && *meta.images == *image_prefix(&bounds.images, meta.tokens.len())
+             && engine.checkpoint_compatible(&meta.shape);
++        let strict = strict_match(&meta.tokens, tokens);
++        if debug {
++            eprintln!(
++                "[prefix-debug] saved={} tip={} cap={} compatible={} strict={} mode={:?}/{:?} patch={}/{} tool_start={:?}",
++                meta.tokens.len(),
++                tokens.len(),
++                cap,
++                compatible,
++                strict,
++                mode,
++                meta.mode,
++                patch_cache_key,
++                meta.patch_cache_key,
++                meta.tool_start,
++            );
++        }
+         match_score(
+             &meta.tokens,
+             tokens,
+@@ -827,6 +844,7 @@ mod tests {
                  messages: vec![Turn::User(prompt.into())],
                  tools: vec![],
                  max_tokens: 32,
