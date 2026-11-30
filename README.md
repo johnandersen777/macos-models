@@ -74,9 +74,13 @@ scripts/inkling-pi "explain this repo"   # pi -> :12434, model inkling-2-mini
 Production switch (both units installed; one 16 GB card means one engine at a time):
 
 ```bash
+scripts/install_inkling_units.sh         # units + SELinux bin_t labels (re-run after edits)
 scripts/local-models-use inkling         # disables Bonsai, enables inkspren on :12434
 scripts/local-models-use bonsai          # rollback
 ```
+
+Editing `run_inkspren.sh` or `inkling_ready.sh` recreates it with `user_home_t`;
+systemd then fails `203/EXEC`. `install_inkling_units.sh` restores the label.
 
 `./scripts/modelscope status` reports engine, model, port, PID, ctx and
 readiness source for either backend. No Inkling tok/s number is settled yet;

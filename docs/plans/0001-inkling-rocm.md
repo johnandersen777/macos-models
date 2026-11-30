@@ -168,6 +168,18 @@ Measured 2026-11-29: ROCm load 9.0 s, ready 14.1 s, **12.24 GiB VRAM idle**
 Short text turns returned `ok` in ~0.3–0.4 s. Production cutover then moved the
 same server to `:12434` under `local-models-inkling.service`.
 
+Cutover fixes, each found by replaying a real client request:
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| 400 `messages[1].role` | Claude Code sends `role:"system"` inside messages | carry it as a user turn |
+| 400 `tools[52].name` | chrome-devtools MCP names reach 76 chars | allow 128 |
+| 400 `max_tokens exceeds 16384` | server-side cap rejected pi/Claude values | omit `--max-tokens`; per-request value still bounded by ctx |
+| 203/EXEC, unit stuck activating | editing the launcher reset its SELinux label | `Type=exec`, 180 s post timeout, `install_inkling_units.sh` |
+
+Production verification: `inkling-pi -p "say hi"` and `inkling-claude -p "say hi"`
+both exit 0 against `:12434` (Claude sends 93 tool definitions).
+
 - Readiness: `curl -fsS http://127.0.0.1:8899/v1/models`.
 - Probe text, SSE, tool call, `cache_control`, and a 240K-input request.
 - Test `--ctx 278528` variant for a true 262K-token prompt (input-only window).
@@ -221,6 +233,7 @@ scripts/local-models-use bonsai     # rollback
 | `scripts/inkling_ready.sh` | poll `/v1/models`; optional 1-token smoke |
 | `scripts/inkling-claude`, `scripts/inkling-pi` | direct client launchers |
 | `scripts/local-models-use` | safe Bonsai ↔ Inkling switch |
+| `scripts/install_inkling_units.sh` | install units + SELinux `bin_t` labels |
 | `scripts/systemd/local-models-inkling.service` | production unit |
 | `patches/0001-inkling-serve-client-compat.patch` | server-side API widening |
 | `scripts/lib/inkling.sh` | shared launcher helpers for Inkling (separate from Bonsai `common.sh`) |
