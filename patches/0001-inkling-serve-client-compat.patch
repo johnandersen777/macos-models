@@ -331,7 +331,7 @@ index 263880a..b62a052 100644
              cache_marks: Vec::new(),
          };
 diff --git a/crates/inkspren-serve/src/tools.rs b/crates/inkspren-serve/src/tools.rs
-index f8d0264..d27345e 100644
+index f8d0264..fe539e0 100644
 --- a/crates/inkspren-serve/src/tools.rs
 +++ b/crates/inkspren-serve/src/tools.rs
 @@ -51,7 +51,7 @@ pub(super) fn decode_tools(
@@ -354,7 +354,22 @@ index f8d0264..d27345e 100644
          ],
          field,
      )?;
-@@ -155,7 +159,11 @@ fn decode_turns(
+@@ -115,9 +119,12 @@ fn decode_tool(
+         }
+     }
+     let name = string(tool, "name", field)?;
+-    if name.len() > 64 || !identifier(name) {
++    // Claude Code's MCP tool names routinely exceed Anthropic's 64-char
++    // convention (chrome-devtools names reach 76). The engine only renders the
++    // name, so allow 128 while keeping the identifier charset.
++    if name.len() > 128 || !identifier(name) {
+         return Err(ApiError::invalid(format!(
+-            "{field}.name must contain 1–64 ASCII letters, digits, underscores or hyphens"
++            "{field}.name must contain 1–128 ASCII letters, digits, underscores or hyphens"
+         )));
+     }
+     let description = match tool.get("description") {
+@@ -155,7 +162,11 @@ fn decode_turns(
          let field = format!("{field}.content");
          let turn = turns.len();
          match role {
@@ -367,7 +382,7 @@ index f8d0264..d27345e 100644
                  turns.push(decode_user(content, &field, turn, marks)?)
              }
              Some("user") => decode_results(content, &field, &mut pending, &mut turns, marks)?,
-@@ -330,6 +338,16 @@ fn decode_assistant<'a>(
+@@ -330,6 +341,16 @@ fn decode_assistant<'a>(
                      input: input.clone(),
                  });
              }
@@ -384,7 +399,14 @@ index f8d0264..d27345e 100644
              kind => {
                  return Err(ApiError::invalid(format!(
                      "{field}: assistant content type {kind:?} is not supported"
-@@ -627,8 +645,6 @@ mod tests {
+@@ -621,14 +642,12 @@ mod tests {
+             json!([tool("")]),
+             json!([tool("lookup?")]),
+             json!([tool("あ")]),
+-            json!([tool(&"a".repeat(65))]),
++            json!([tool(&"a".repeat(129))]),
+             json!([{"name":1, "input_schema":{"type":"object"}}]),
+             json!([{"name":"lookup", "description":null, "input_schema":{"type":"object"}}]),
              json!([{"name":"lookup", "input_schema":[]}]),
              json!([{"name":"lookup", "input_schema":{"type":"array"}}]),
              json!([{"name":"lookup", "type":"web_search_20250305", "input_schema":{"type":"object"}}]),
@@ -393,7 +415,7 @@ index f8d0264..d27345e 100644
          ] {
              invalid(json!({"tools": tools, "messages":[user(json!("hi"))]}));
          }
-@@ -638,12 +654,44 @@ mod tests {
+@@ -638,12 +657,44 @@ mod tests {
              json!({"type":"tool", "name":"lookup"}),
              json!({"type":"any"}),
              json!({"type":"none"}),
