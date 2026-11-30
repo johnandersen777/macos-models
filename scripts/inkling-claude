@@ -13,11 +13,12 @@ REPO_DIR="$(cd "$(dirname "$SELF")/.." && pwd)"
 
 command -v claude >/dev/null || { echo "claude not found on PATH" >&2; exit 1; }
 ensure_inkspren
+ensure_switchyard_inkling
 
 MODEL="inkling-2-mini"
 CTX="${CTX_SIZE:-262144}"
 
-export ANTHROPIC_BASE_URL="http://127.0.0.1:$INKSPREN_PORT"
+export ANTHROPIC_BASE_URL="http://127.0.0.1:$SWITCHYARD_PORT"
 export ANTHROPIC_API_KEY=""
 export ANTHROPIC_AUTH_TOKEN="local"
 export ANTHROPIC_MODEL="$MODEL"

@@ -1,0 +1,11 @@
+# Switchyard in front of inkspren's Anthropic Messages server.
+#
+# Inbound clients use model id "inkling-2-mini"; switchyard translates either
+# Anthropic Messages or OpenAI Chat Completions to the Anthropic-native
+# upstream. Keep this file free of credentials: the upstream is loopback.
+routes:
+  inkling-2-mini:
+    model: inkling-2-mini
+    base_url: http://127.0.0.1:12434
+    format: anthropic
+    timeout_secs: 1800

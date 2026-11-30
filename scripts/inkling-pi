@@ -15,12 +15,13 @@ REPO_DIR="$(cd "$(dirname "$SELF")/.." && pwd)"
 
 command -v deno >/dev/null || { echo "missing deno" >&2; exit 1; }
 ensure_inkspren
+ensure_switchyard_inkling
 ensure_pi_provider
 
 PI_VERSION="${PI_VERSION:-0.84.2}"
 THINKING="${PI_THINKING:-medium}"
 
-echo "pi -> inkspren :$INKSPREN_PORT (inkling-2-mini, thinking=$THINKING)" >&2
+echo "pi -> switchyard :$SWITCHYARD_PORT -> inkspren :$INKSPREN_PORT (inkling-2-mini, thinking=$THINKING)" >&2
 exec env PI_OFFLINE=1 \
     deno run -A "npm:@earendil-works/pi-coding-agent@$PI_VERSION" \
     --provider inkspren --model inkling-2-mini --thinking "$THINKING" "$@"

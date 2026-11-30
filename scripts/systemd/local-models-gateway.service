@@ -1,0 +1,32 @@
+# Switchyard gateway in front of inkspren — systemd unit.
+#
+# Clients use :4000. Inbound Anthropic Messages and OpenAI Chat Completions
+# both route to the Anthropic-native inkspren server on :12434.
+#
+# Install with scripts/install_inkling_units.sh (also relabels the launcher).
+# Switch with scripts/local-models-use inkling|bonsai.
+
+[Unit]
+Description=switchyard gateway -> inkspren Inkling 2 Mini
+After=network-online.target local-models-inkling.service
+Wants=network-online.target local-models-inkling.service
+
+[Service]
+Type=exec
+User=johnandersen777
+Group=johnandersen777
+WorkingDirectory=/home/johnandersen777/src/johnandersen777/local-models
+SELinuxContext=system_u:system_r:unconfined_service_t:s0
+Environment=HOME=/home/johnandersen777
+Environment=SWITCHYARD_PORT=4000
+Environment=INKSPREN_PORT=12434
+ExecStart=/home/johnandersen777/src/johnandersen777/local-models/scripts/run_switchyard_inkling.sh
+ExecStartPost=/home/johnandersen777/src/johnandersen777/local-models/scripts/inkling_ready.sh 4000 120
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=180
+TimeoutStopSec=30
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

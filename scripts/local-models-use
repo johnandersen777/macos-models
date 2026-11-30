@@ -15,6 +15,8 @@ TARGET="${1:-}"
 PORT=12434
 BONSAI=local-models.service
 INKLING=local-models-inkling.service
+GATEWAY=local-models-gateway.service
+GATEWAY_PORT=4000
 
 case "$TARGET" in
     inkling|bonsai) ;;
@@ -24,10 +26,11 @@ esac
 SUDO="${SUDO:-sudo}"
 systemctl cat "$BONSAI" >/dev/null 2>&1 || { echo "missing unit: $BONSAI" >&2; exit 1; }
 systemctl cat "$INKLING" >/dev/null 2>&1 || { echo "missing unit: $INKLING" >&2; exit 1; }
+systemctl cat "$GATEWAY" >/dev/null 2>&1 || { echo "missing unit: $GATEWAY" >&2; exit 1; }
 
 if [[ "$TARGET" == "inkling" ]]; then
-    if systemctl is-active --quiet "$INKLING"; then
-        echo "already active: $INKLING" >&2
+    if systemctl is-active --quiet "$INKLING" && systemctl is-active --quiet "$GATEWAY"; then
+        echo "already active: $INKLING + $GATEWAY" >&2
         exit 0
     fi
     "$SUDO" systemctl disable --now "$BONSAI" 2>/dev/null || true
@@ -36,6 +39,7 @@ else
         echo "already active: $BONSAI" >&2
         exit 0
     fi
+    "$SUDO" systemctl disable --now "$GATEWAY" 2>/dev/null || true
     "$SUDO" systemctl disable --now "$INKLING" 2>/dev/null || true
 fi
 
@@ -47,9 +51,15 @@ if curl -fsS --max-time 2 "http://127.0.0.1:$PORT/props" >/dev/null 2>&1; then
 fi
 
 if [[ "$TARGET" == "inkling" ]]; then
+    if curl -fsS --max-time 2 "http://127.0.0.1:$GATEWAY_PORT/health" >/dev/null 2>&1; then
+        echo "port $GATEWAY_PORT already has a switchyard outside systemd." >&2
+        echo "Stop it before starting $GATEWAY." >&2
+        exit 1
+    fi
     "$SUDO" systemctl enable --now "$INKLING"
-    "$REPO_DIR/scripts/inkling_ready.sh" "$PORT" 900
-    echo "active: inkling-2-mini on :$PORT" >&2
+    "$SUDO" systemctl enable --now "$GATEWAY"
+    "$REPO_DIR/scripts/inkling_ready.sh" "$GATEWAY_PORT" 900
+    echo "active: switchyard :$GATEWAY_PORT -> inkling-2-mini :$PORT" >&2
 else
     "$SUDO" systemctl enable --now "$BONSAI"
     for _ in $(seq 1 900); do
