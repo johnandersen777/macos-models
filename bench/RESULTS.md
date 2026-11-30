@@ -19,7 +19,7 @@ shown in `bench/README.md`.
 | Decode, empty context | 44.1 tok/s |
 | Decode, 8K context | 38.0 tok/s |
 | Decode, 32K context | 25.1 tok/s (q4_0 KV) / **41.4** (f16 KV, <=64K) |
-| Decode, copy-heavy code edit | **147 tok/s** with ngram speculation |
+| Decode, copy-heavy code edit | **147 tok/s** with ngram speculation (202.7 at `size_n=6`, thinking off; ~90-95 thinking on) |
 
 ## ngram speculative decoding is the biggest lever, and it is free
 
@@ -43,6 +43,15 @@ the file), same server, thinking off:
 because it costs nothing where it does not apply: the same flags on prose
 measured 37.8 vs 38.0 tok/s, i.e. nothing. `ngram-cache` is *not* safe and is
 excluded.
+
+These numbers are the `size_n=12` default. The lookup length is the real lever:
+`--spec-ngram-simple-size-n 6` takes the same copy-heavy edit from 88.1 to 202.7
+tok/s thinking-off (ledger
+`ngram-simple-lookup-length-6-beats-default-on-copy-decode`). With reasoning
+**on** the ceiling is much lower — ngram drafts novel reasoning text only ~4% of
+steps, so the best arm measures ~90-95 tok/s against 49.5 with no speculation,
+and coverage x acceptance is the limiter (ledger
+`thinking-on-spec-decode-ceiling-is-drafter-coverage`).
 
 It also holds on the KV path that 262K forces. Same workload with **q4_0 KV**
 instead of f16:
@@ -246,10 +255,14 @@ LCP matching still holds at depth is untested.
 
 ## Things that did not work out
 
-**Speculative decoding with a draft model is unavailable.** Bonsai 2 ships no
-MTP, DFlash or dspark drafter, so `-md` / `draft-mtp` / `draft-dspark` have
-nothing to point at. `ProCreations/Ternary-Bonsai-2-27B-{MTP,DFlash2}` are
-third-party, unreferenced by PrismML, and not used here.
+**Speculative decoding with a draft model is available now.** Bonsai 2 ships no
+MTP or DFlash pack, but PrismML's first-party dspark drafter runs: retag its
+mislabelled `token_embd.weight` with `scripts/patch_dspark_gguf.py`, set
+`LLAMA_DSPARK_MARKOV_CUDA=1`, and it takes TG 49.58 -> 101.26 tok/s at ctx
+32768 (ledger `dspark-draft-model-doubles-decode`). The three arms, identical
+drafting: none 49.58 / dspark+host Markov 25.71 / dspark+HIP Markov 101.26.
+`ProCreations/Ternary-Bonsai-2-27B-{MTP,DFlash2}` are third-party,
+unreferenced by PrismML, and still not used here.
 
 **`PTQ1_0` (1-bit) is slower here, not faster** — 32.4 tok/s vs 39.6 for
 `PQ2_0`. The model card's advice that the 1-bit pack wins decode on Ada/L4 does

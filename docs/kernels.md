@@ -498,12 +498,17 @@ version of this item got wrong or omitted:
   for "a lot of longer repetitions" with a short high-precision draft
   (`docs/speculative.md:190-199`); it is not in `bench/configs.py` at all.
 
-Draft models: none is obtainable. PrismML's first-party dspark drafter exists,
-but its Markov head is compiled **CUDA/Metal only**
-(`common/CMakeLists.txt:215`, `:224`) and the ROCm `libllama-common.so` exports
-zero `dspark_markov` symbols -- a HIP port, not a config change. The
-third-party MTP pack clamps to one draft token (`num_mtp_layers: 1`) and its
-own authors measured **+1.26%**.
+Draft models: obtainable now, and adopted. PrismML's first-party dspark drafter
+runs: after `scripts/patch_dspark_gguf.py` retags one mislabelled tensor and with
+`LLAMA_DSPARK_MARKOV_CUDA=1` forcing the HIP Markov backend, it takes TG 49.58
+-> 101.26 tok/s at ctx 32768 (+104%, 94.3% acceptance) -- ledger
+`dspark-draft-model-doubles-decode`. The CUDA/Metal-only Markov kernel
+(`common/CMakeLists.txt:215`, `:224`, ROCm exports zero `dspark_markov`
+symbols) was a real blocker, but it was NOT the one that stopped dspark: the
+real blocker was that `llama-server` never called `llama_set_capture_layers()`,
+so every request 500d with `no capture embeddings`. Both are fixed. The
+third-party MTP pack is still not used; it clamps to one draft token
+(`num_mtp_layers: 1`) and its own authors measured **+1.26%**.
 
 **2. SOLVED, and it was the right suspicion.** This item predicted statically
 that the two KV arms of the central A/B run different FA kernels. Profile

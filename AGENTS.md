@@ -85,8 +85,13 @@ Two consequences that dominate everything else:
 1. **The prompt cache is the product, not an optimisation.** A cold full-window
    prefill is ~22 minutes; if checkpoints do not fire, every turn pays it.
 2. **Depth is the enemy.** Decode falls 44.1 -> 25.1 -> 5.75 tok/s as context
-   goes empty -> 32K -> 259K, and q4_0 is forced at 262K, so the KV read path
-   is the cost. Optimising the GEMV does nothing for this.
+   goes empty -> 32K -> 259K, and q4_0 is forced at 262K. Bonsai 2 is a qwen35
+   hybrid — 64 layers, `full_attention_interval: 4`, so **16 full-attention +
+   48 recurrent** (`gated_delta_net`) layers, dense — and only the 16 attention
+   layers carry the depth cost: decode is -27.5% from empty to depth 32768. But
+   the single-row weight GEMV `mul_mat_vec_q<PQ2_0>` already runs at **84.3% of
+   the 590 GB/s memory floor** (497.6 GB/s), so the GEMV is nearly exhausted and
+   the remaining depth cost is in the attention read path, not the GEMV.
 
 Two headline numbers in `bench/RESULTS.md` are controls, not this config: 147 vs
 49 tok/s on a copy-heavy edit with ngram (`e7393f0`) and 44.1 tok/s

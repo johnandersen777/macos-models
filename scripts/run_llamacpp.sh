@@ -11,6 +11,7 @@
 # Env overrides:
 #   MODEL             path to a .gguf (default: the PQ2_0 pack in ./models)
 #   LLAMACPP_BIN      path to the fork's llama-server
+#   LLAMACPP_HOST     address to bind (default: 0.0.0.0, all interfaces)
 #   LLAMACPP_PORT     port to listen on (default: 12434; 8080 is taken by the
 #                     systemd embedding server on this box)
 #   CTX_SIZE          context window in tokens (default: 262144). The model
@@ -53,6 +54,7 @@ if [ -z "${MODEL:-}" ]; then
     [ -z "$MODEL" ] && MODEL="$(ls "$REPO_DIR"/models/*.gguf 2>/dev/null | head -1)"
 fi
 PORT="${LLAMACPP_PORT:-12434}"
+HOST="${LLAMACPP_HOST:-0.0.0.0}"
 CTX_SIZE="${CTX_SIZE:-262144}"
 GPU_OFFLOAD="${GPU_OFFLOAD:-999}"
 KV_TYPE="${KV_TYPE:-auto}"
@@ -79,7 +81,7 @@ echo "model=$(basename "$MODEL")  port=$PORT  ctx=$CTX_SIZE  kv=$KV_TYPE  gpu_la
 
 ARGS=(
     -m "$MODEL"
-    --host 127.0.0.1
+    --host "$HOST"
     --port "$PORT"
     -c "$CTX_SIZE"
     -a "$ALIAS"
@@ -106,8 +108,7 @@ fi
 # the standard OpenAI `tools` array.
 #
 # Deliberately NOT passing --no-agent, matching PrismML's own run scripts: it
-# gates the server's built-in agent tooling, and this server only ever binds
-# loopback, so there is nothing to gain by risking the tool-call path.
+# gates the server's built-in agent tooling.
 ARGS+=(--jinja)
 
 # The model's own template rejects any reasoning_effort outside
@@ -160,9 +161,21 @@ fi
 # same workload. And drafting only pays when the output repeats the context --
 # with thinking on, a model emits prose and the gain disappears entirely, which
 # is why it composes with the reasoning setting rather than replacing it.
+#
+# The lookup length matters more than anything else here. The default
+# --spec-ngram-simple-size-n 12 only fires on long exact repeats and measures
+# 88.1 tok/s on the same copy edit; 6 measures 202.7 (n=9, CV 0.9%), and holds
+# across kv16/kv8/kv4, context size and -b/-ub. size_m is already at its optimum
+# by default (48). See bench/LEDGER.toml
+# ngram-simple-lookup-length-6-beats-default-on-copy-decode -- the win is
+# scoped to the copy-heavy, thinking-off case and is not claimed for prose.
+# A caller can still override via LLAMACPP_EXTRA, which is appended after this.
 SPEC_TYPE="${SPEC_TYPE:-ngram-simple}"
 if [ -n "$SPEC_TYPE" ] && [ "$SPEC_TYPE" != "none" ]; then
     ARGS+=(--spec-type "$SPEC_TYPE")
+    case "$SPEC_TYPE" in
+        *ngram-simple*) ARGS+=(--spec-ngram-simple-size-n 6) ;;
+    esac
 fi
 
 # shellcheck disable=SC2206

@@ -150,6 +150,32 @@ def find_free_port(start: int = 18100, end: int = 18300) -> int:
     raise BenchError(f"no free port in {start}-{end}")
 
 
+def kv_tag(flags: list[str]) -> str:
+    """Filesystem-safe tag naming the KV cache type a flag list resolves to.
+
+    A saved slot is valid only for the same model, KV cache type, `-c` and
+    prompt, so the tag has to distinguish the cache type. It defaults to f16
+    because that is what the model uses when no `--cache-type-*` flag is given
+    -- tagging an untagged config as anything else would let it restore a cache
+    built with different precision.
+    """
+
+    def value(name: str) -> str:
+        try:
+            idx = flags.index(name)
+        except ValueError:
+            return "f16"
+        return flags[idx + 1] if idx + 1 < len(flags) else "f16"
+
+    # The filename is passed through fs_validate_filename, so no path
+    # separators or spaces are allowed. Known values (q4_0, f16) are already
+    # safe; the substitution only guards against a future value that is not.
+    def safe(text: str) -> str:
+        return "".join(c if c.isalnum() or c in "-_" else "_" for c in text)
+
+    return f"k-{safe(value('--cache-type-k'))}_v-{safe(value('--cache-type-v'))}"
+
+
 @dataclass
 class Timings:
     """Timings reported by llama-server for one request."""
@@ -219,6 +245,18 @@ class Client:
 
     def props(self) -> dict[str, Any]:
         return self._request("/props", timeout=30)
+
+    def slot_save(self, filename: str, slot_id: int = 0) -> dict[str, Any]:
+        """Persist one slot's KV cache to <--slot-save-path>/<filename>.
+
+        The server resolves `filename` against its own `--slot-save-path` and
+        rejects anything with a path separator, so callers pass a bare name.
+        """
+        return self._request(f"/slots/{slot_id}?action=save", {"filename": filename})
+
+    def slot_restore(self, filename: str, slot_id: int = 0) -> dict[str, Any]:
+        """Load a previously saved KV cache into one slot."""
+        return self._request(f"/slots/{slot_id}?action=restore", {"filename": filename})
 
     def tokenize(self, content: str) -> list[int]:
         return self._request("/tokenize", {"content": content}, timeout=300)["tokens"]

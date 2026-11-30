@@ -15,7 +15,7 @@
 # SDK notes in README.
 set -euo pipefail
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_DIR="$(cd "$(dirname $(realpath "${BASH_SOURCE[0]}"))/.." && pwd)"
 # shellcheck source=lib/common.sh
 . "$REPO_DIR/scripts/lib/common.sh"
 

@@ -1,4 +1,4 @@
-# Ternary-Bonsai-2-27B llama.cpp server (PrismML fork, ROCm) — systemd unit.
+# Ternary-Bonsai-2-27B llama.cpp server (locally-built fork, ROCm) — systemd unit.
 #
 # Runs the model server in the foreground so systemd supervises it directly:
 # a crash (an OOM on the 16 GB card, say) triggers Restart=always rather than
@@ -6,31 +6,52 @@
 #
 # Install (as root or with sudo):
 #   sudo install -m 644 scripts/systemd/local-models.service /etc/systemd/system/
+#   # SELinux is Enforcing and this launcher lives under /home (user_home_t),
+#   # which systemd's init_t cannot exec — without this it fails with
+#   # 203/EXEC "Permission denied" in a restart loop. Persist the rule so a
+#   # relabel does not undo it:
+#   sudo semanage fcontext -a -t bin_t ".../local-models/scripts/run_llamacpp.sh"
+#   sudo restorecon -v ".../local-models/scripts/run_llamacpp.sh"
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now local-models
 #
-# Then the launchers (`bonsai-claude`, `bonsai-pi`) reuse this server — they
-# check :12434/health and only start their own if it is missing. Do NOT also
-# run `scripts/run_llamacpp.sh` manually while the service is active.
+# Then the launchers (`bonsai-claude`, `bonsai-pi`) and the opencode provider
+# `bonsai` (~/.config/opencode/opencode.jsonc) reuse this server — they check
+# :12434/health and only start their own if it is missing. Do NOT also run
+# `scripts/run_llamacpp.sh` manually while the service is active.
 #
 # Port 12434 (8080 is taken by the systemd embedding server on this box).
 
 [Unit]
-Description=Ternary-Bonsai-2-27B llama.cpp server (PrismML fork, ROCm, 262K ctx)
+Description=Ternary-Bonsai-2-27B llama.cpp server (local fork build, ROCm, 262K ctx)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
+# SELinux is Enforcing and the launcher lives under /home (user_home_t), which
+# systemd's init_t cannot exec — a 203/EXEC "Permission denied" restart loop.
+# The fix is the file label (see the install notes above): relabel the launcher
+# bin_t. This line additionally pins the unconfined domain that the sibling
+# llama-embed.service already runs in, so the fork binary and GGUF under /home
+# are readable once the launcher starts.
+SELinuxContext=system_u:system_r:unconfined_service_t:s0
+# The launcher resolves paths relative to the repo but falls back through
+# $HOME; systemd does not set HOME for system units, so set it explicitly.
+Environment=HOME=/home/johnandersen777
 Environment=LLAMACPP_PORT=12434
-# Full 262K window. KV_TYPE=q4_0 (the default) is what makes it fit: f16 KV
-# costs 64 KiB/token, i.e. 16 GiB at 262K, which is the whole card.
+# Full 262K window. q4_0 KV is what makes it fit: f16 KV costs 64 KiB/token,
+# i.e. 16 GiB at 262K, which is the whole card.
 Environment=CTX_SIZE=262144
 Environment=KV_TYPE=q4_0
-# Path to the PrismML fork's llama-server. Without this the launcher searches
-# ~/prism-llama.cpp and then falls back to a stock llama-server, which cannot
-# run the ternary packs at all.
-Environment=LLAMACPP_BIN=/home/johnandersen777/prism-llama.cpp/rocm/llama-prism-b10685-7dffb15/llama-server
+# Pin the LOCALLY-BUILT fork, NOT the PrismML release. A release archive cannot
+# carry the local TILE routing patch (+17.99% TG) or the dspark capture wiring,
+# and an explicit LLAMACPP_BIN outranks the implicit local-build preference in
+# scripts/lib/backend.sh — so naming the release here silently loses those wins.
+# See AGENTS.md, "Where the binary comes from".
+Environment=LLAMACPP_BIN=/home/johnandersen777/src/prism-llama-src/build-ninja/bin/llama-server
+Environment=THINKING=on
+Environment=SPEC_TYPE=ngram-simple
 ExecStart=/home/johnandersen777/src/johnandersen777/local-models/scripts/run_llamacpp.sh
 Restart=always
 RestartSec=5

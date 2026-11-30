@@ -68,7 +68,11 @@ Only the 16 attention layers hold a KV cache, at 64 KiB/token in f16 — 16 GiB
 at 262144 tokens, which is the entire card. q4_0 brings that to ~4.5 GiB, and
 that is what makes 262144 reachable at all.
 
-**Speculative decoding has no draft model.** Bonsai 2 ships no MTP, DFlash or
-dspark pack, so `-md`/`draft-mtp`/`draft-dspark` have nothing to point at. Only
-the `ngram-*` types are usable, and they need no drafter — they draft from
-repeated n-grams already in the context, which suits code editing.
+**Speculative decoding does have a draft model now.** Bonsai 2 has no MTP or
+DFlash pack, but PrismML's first-party **dspark** drafter exists and runs: retag
+its mislabelled `token_embd.weight` with `scripts/patch_dspark_gguf.py`, set
+`LLAMA_DSPARK_MARKOV_CUDA=1`, and it takes TG from 49.58 to 101.26 tok/s at ctx
+32768 — ledger `dspark-draft-model-doubles-decode`. The old "no MTP, DFlash or
+dspark pack" claim is obsolete. The `ngram-*` types remain the default for
+copy-heavy edits and need no drafter — they draft from repeated n-grams already
+in the context, which suits code editing.

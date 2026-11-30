@@ -42,6 +42,7 @@ from llamacpp import (  # noqa: E402
     Server,
     check_measurement,
     estimate_seconds,
+    kv_tag,
     summarize,
     vram_used_mb,
 )
@@ -87,6 +88,23 @@ class Measurement:
     sd_tg: float = 0.0
     cv_pct: float = 0.0
     mde_pct: float = 0.0
+    # Set when the run was measured off a restored KV slot: PP is unavailable
+    # (nothing was prefilled), so a PP of 0 here means "not measured", not
+    # "measured as very slow". Kept visible so the two cannot be confused.
+    primed: bool = False
+    slot_file: str = ""
+    # Reps whose predicted_n < n_predict: the model hit EOS early, so the decode
+    # leg was shorter than asked and the rep is a weaker TG sample. Counted
+    # rather than dropped, because a silently discarded rep is how a
+    # non-measurement gets recorded as a stable one.
+    short_decodes: int = 0
+    # A slot file existing is not the same as a usable cache. `restore_attempted`
+    # records that a restore was issued; `restore_failed` records that the
+    # following completion still prefilled the whole prompt (cache_n ~ 0), which
+    # is what this fork build does. `primed` is set from the completion's own
+    # cache_n, never from the file's presence.
+    restore_attempted: bool = False
+    restore_failed: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -141,6 +159,18 @@ def median_run(values: list[float]) -> float:
     return statistics.median(values) if values else 0.0
 
 
+def slot_filename(flags: list[str], ctx: int, size: int) -> str:
+    """Deterministic slot key for one (KV type, ctx, prompt size).
+
+    Batch/ubatch flags are deliberately excluded: they change how the prompt is
+    ingested, not the KV values it produces, so two configs that differ only in
+    `-b` may share one saved cache. `ctx` is included because `-c` is fixed at
+    launch and sizes the cache; `size` because the saved prefix is only reusable
+    for a prompt of the same length.
+    """
+    return f"{kv_tag(flags)}-ctx{ctx}-tok{size}.bin"
+
+
 # estimate_seconds now lives in llamacpp.py, next to the timeout derived from
 # it. A local copy is how the two drifted apart: the estimator blessed a 768s
 # prefill while the HTTP client killed it at 300s.
@@ -153,14 +183,38 @@ def measure_point(
     target_tokens: int,
     n_predict: int,
     reps: int,
+    *,
+    reuse_dir: Path | None = None,
+    slot_file: str = "",
 ) -> Measurement:
-    """Run `reps` identical completions at one prompt size and report medians."""
+    """Run `reps` identical completions at one prompt size and report medians.
+
+    With `reuse_dir` set, the prefill is paid once and amortised:
+
+      * no saved slot  -> rep 0 pays the real prefill (the PP sample), the clean
+        prompt KV is saved, reps 1+ reuse it. TG is the median over every rep.
+      * a saved slot   -> rep 0 is given the restored cache once. If the
+        completion reports it was served from cache (`cache_n` covers the
+        prompt), PP is unavailable and reported as 0 with `primed = True`. If
+        not, the restore did not take: that rep has already paid the full
+        prefill, so it becomes the PP sample, `restore_failed` is set, and reps
+        1+ reuse the in-memory cache.
+
+    `primed` is therefore read from the completion, never from the file's
+    existence. On this fork build the restore is a no-op -- it loads the bytes
+    and reports n_restored, then the next completion still re-prefills the whole
+    prompt -- so trusting the file would report PP=0 for work actually paid.
+
+    The save still happens after rep 0 and before reps 1+, so what is persisted
+    is the clean prompt KV rather than prompt plus generated tokens.
+    """
     point = Measurement(
         config=config_name,
         ctx=ctx,
         target_prompt_tokens=target_tokens,
         n_predict=n_predict,
         reps=reps,
+        slot_file=slot_file if reuse_dir is not None else "",
     )
     try:
         prompt, actual = build_prompt(client, target_tokens)
@@ -170,15 +224,36 @@ def measure_point(
         return point
 
     point.actual_prompt_tokens = actual
+    # Try the saved slot, but do not trust it: a file existing is not a usable
+    # cache. `primed` is decided by the FIRST completion's own cache_n below,
+    # never by the file's presence -- otherwise a run reports PP=0 for a
+    # prefill it actually paid, which is exactly the class of silent
+    # non-measurement this harness exists to prevent.
+    slot_exists = reuse_dir is not None and (reuse_dir / slot_file).exists()
+    if slot_exists:
+        try:
+            client.slot_restore(slot_file)
+            point.restore_attempted = True
+        except Exception as exc:  # noqa: BLE001 - a miss just costs the prefill
+            print(f"      slot restore failed: {exc}", flush=True)
+
     tgs: list[float] = []
     pps: list[float] = []
     walls: list[float] = []
     try:
         for rep in range(reps):
-            # cache_prompt=False forces a genuine prefill of the whole prompt
-            # every rep; with caching on, rep 2+ would measure almost nothing.
+            if reuse_dir is None:
+                # Unchanged default: every rep re-prefills, so PP and TG are
+                # both real samples on every rep.
+                cache_prompt = False
+            elif rep == 0:
+                # One attempt at the restored cache. If it misses, this rep has
+                # already paid the full prefill, so it becomes the PP sample.
+                cache_prompt = point.restore_attempted
+            else:
+                cache_prompt = True
             _body, timings = client.completion(
-                prompt, n_predict=n_predict, cache_prompt=False
+                prompt, n_predict=n_predict, cache_prompt=cache_prompt
             )
             # Reject a rep that measured nothing rather than quietly skipping
             # it: silently dropping reps until the median looks stable is how
@@ -190,7 +265,26 @@ def measure_point(
                 point.error = f"rep {rep}: {exc}"
                 return point
             tgs.append(timings.predicted_per_second)
-            pps.append(timings.prompt_per_second)
+            if reuse_dir is None:
+                pps.append(timings.prompt_per_second)
+                point.pp_ms = timings.prompt_ms
+            elif rep == 0:
+                if point.restore_attempted and timings.cache_n >= max(1, actual // 2):
+                    # Served from the restored cache: nothing was prefilled, so
+                    # there is no PP to report.
+                    point.primed = True
+                else:
+                    if point.restore_attempted:
+                        point.restore_failed = True
+                        print(
+                            "      slot restore did not take "
+                            f"(cache_n={timings.cache_n}); fallback to real prefill",
+                            flush=True,
+                        )
+                    pps.append(timings.prompt_per_second)
+                    point.pp_ms = timings.prompt_ms
+            if timings.predicted_n < n_predict:
+                point.short_decodes += 1
             walls.append(timings.wall_ms)
             point.reps_detail.append(
                 {
@@ -202,11 +296,19 @@ def measure_point(
                     "wall_ms": round(timings.wall_ms, 2),
                     "predicted_n": timings.predicted_n,
                     "prompt_n": timings.prompt_n,
+                    "cache_n": timings.cache_n,
                 }
             )
             point.predicted_n = timings.predicted_n
-            point.pp_ms = timings.prompt_ms
             point.tg_ms = timings.predicted_ms
+            if reuse_dir is not None and rep == 0 and not point.primed:
+                # Save this run's clean prompt KV for later configs. Best
+                # effort: losing the saved cache costs a future prefill, but
+                # must not discard a rep that already measured fine.
+                try:
+                    client.slot_save(slot_file)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"      slot save failed: {exc}", flush=True)
     except Exception as exc:  # noqa: BLE001
         point.ok = False
         point.error = f"completion failed: {exc}"
@@ -251,6 +353,7 @@ def run_config(
     timeout: float = 300.0,
     max_seconds: float = 120.0,
     allow_slow: bool = False,
+    reuse_dir: Path | None = None,
 ) -> RunResult:
     """Launch one server and measure every requested prompt size against it.
 
@@ -266,7 +369,13 @@ def run_config(
         model=model,
     )
     log = RESULTS_DIR / f"server-{config_name}-ctx{ctx}.log"
-    server = Server(binary=binary, model=model, flags=[*flags, "-c", str(ctx)], log_path=log)
+    server_flags = [*flags, "-c", str(ctx)]
+    if reuse_dir is not None:
+        # The server resolves save/restore filenames against its own path and
+        # is disabled without this flag, so it must exist before launch.
+        reuse_dir.mkdir(parents=True, exist_ok=True)
+        server_flags += ["--slot-save-path", str(reuse_dir)]
+    server = Server(binary=binary, model=model, flags=server_flags, log_path=log)
 
     print(f"\n  launching {config_name} @ ctx={ctx} ...", flush=True)
     print(f"    {' '.join(server.command)}", flush=True)
@@ -337,13 +446,25 @@ def run_config(
                 )
                 continue
 
-            point = measure_point(client, config_name, ctx, size, n_predict, reps)
+            point = measure_point(
+                client,
+                config_name,
+                ctx,
+                size,
+                n_predict,
+                reps,
+                reuse_dir=reuse_dir,
+                slot_file=slot_filename(flags, ctx, size) if reuse_dir is not None else "",
+            )
             result.measurements.append(point)
             record(point)
             if point.ok:
+                pp_note = " (restored)" if point.primed else ""
+                if point.restore_failed:
+                    pp_note = " (restore no-op)"
                 print(
                     f"    prompt~{size:>7} (actual {point.actual_prompt_tokens:>7})  "
-                    f"PP {point.pp_tokens_per_second:>9.1f} tok/s  "
+                    f"PP {point.pp_tokens_per_second:>9.1f} tok/s{pp_note}  "
                     f"TG {point.tg_tokens_per_second:>7.1f} tok/s",
                     flush=True,
                 )
@@ -393,6 +514,11 @@ def write_outputs(
                     "sd_tg": point.sd_tg,
                     "cv_pct": point.cv_pct,
                     "mde_pct": point.mde_pct,
+                    "primed": point.primed,
+                    "slot_file": point.slot_file,
+                    "short_decodes": point.short_decodes,
+                    "restore_attempted": point.restore_attempted,
+                    "restore_failed": point.restore_failed,
                     "ok": point.ok,
                     "error": point.error or run.server_error,
                 }
@@ -411,6 +537,11 @@ def write_outputs(
                     "sd_tg": 0.0,
                     "cv_pct": 0.0,
                     "mde_pct": 0.0,
+                    "primed": False,
+                    "slot_file": "",
+                    "short_decodes": 0,
+                    "restore_attempted": False,
+                    "restore_failed": False,
                     "ok": False,
                     "error": run.server_error or "no measurements",
                 }
@@ -426,18 +557,27 @@ def write_outputs(
     # CV and MDE are shown because a TG number without them is not interpretable:
     # at the ~0.9% run-to-run spread measured here, one rep cannot resolve an
     # effect below ~3.6%, which is larger than several claims made from it.
-    md.append("| config | ctx | prompt tok | PP tok/s | TG tok/s | n | CV% | MDE% | ok |")
-    md.append("|---|---:|---:|---:|---:|---:|---:|---:|:--:|")
+    md.append(
+        "| config | ctx | prompt tok | PP tok/s | TG tok/s | n | CV% | MDE% | primed | short | ok |"
+    )
+    md.append("|---|---:|---:|---:|---:|---:|---:|---:|:--:|---:|:--:|")
     for run in results:
         for point in run.measurements:
+            # Mark a restored PP as such: it is 0 because nothing was
+            # prefilled, and reading that as a slow measurement is the exact
+            # confusion the `primed` flag exists to prevent.
+            pp_text = f"{point.pp_tokens_per_second:.1f}"
+            if point.primed:
+                pp_text += " (restored)"
             md.append(
                 f"| {run.config} | {run.ctx} | {point.actual_prompt_tokens} | "
-                f"{point.pp_tokens_per_second:.1f} | {point.tg_tokens_per_second:.1f} | "
+                f"{pp_text} | {point.tg_tokens_per_second:.1f} | "
                 f"{point.n_reps} | {point.cv_pct:.2f} | {point.mde_pct:.2f} | "
+                f"{'yes' if point.primed else 'no'} | {point.short_decodes} | "
                 f"{'yes' if point.ok else 'NO'} |"
             )
         if not run.measurements:
-            md.append(f"| {run.config} | {run.ctx} | - | - | - | - | NO |")
+            md.append(f"| {run.config} | {run.ctx} | - | - | - | - | - | - | - | - | NO |")
     md_path = RESULTS_DIR / f"run-{stamp}.md"
     md_path.write_text("\n".join(md) + "\n")
 
@@ -501,6 +641,23 @@ def main(argv: list[str] | None = None) -> int:
         "--allow-slow",
         action="store_true",
         help="permit measurements estimated to exceed --max-seconds (eg prompt=262144)",
+    )
+    parser.add_argument(
+        "--reuse-kv",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help=(
+            "enable KV slot reuse in DIR (opt-in). The first run of a "
+            "(KV type, ctx, prompt size) primes and saves; later runs try to "
+            "restore and measure decode only. A restored point reports PP=0 and "
+            "is flagged primed -- but only when the completion confirms the "
+            "cache was actually hit; if the restore does not take it falls back "
+            "to a real prefill and flags restore_failed. Verified a no-op on "
+            "this fork build (PRISM PQ2_0 + TILE, kv_unified=false): restore "
+            "reports n_restored, the next completion still re-prefills. "
+            "Default off keeps every rep a full prefill, exactly as before."
+        ),
     )
     parser.add_argument(
         "--fit-only",
@@ -567,6 +724,7 @@ def main(argv: list[str] | None = None) -> int:
                 timeout=args.timeout,
                 max_seconds=args.max_seconds,
                 allow_slow=args.allow_slow,
+                reuse_dir=args.reuse_kv,
             )
         )
 

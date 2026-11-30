@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import statistics
 import sys
 import time
 from dataclasses import asdict, dataclass, field
@@ -139,6 +140,348 @@ SPEC_FLAGS = {
     "ngram-simple-m16": ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "16"],
     "ngram-simple-m24": ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "24"],
     "ngram-simple-m96": ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "96"],
+    # The m16/m24/m96 sweep showed a peak near 24 and a collapse by 96, so this
+    # block brackets the peak. `size-n` is the lookup n-gram length (default
+    # 12): bigger n is a more specific match, so fewer but more accurate drafts.
+    "ngram-simple-m20": ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "20"],
+    "ngram-simple-m28": ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "28"],
+    "ngram-simple-m32": ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "32"],
+    "ngram-simple-m40": ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "40"],
+    "ngram-simple-m24-n6": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "24",
+        "--spec-ngram-simple-size-n", "6",
+    ],
+    "ngram-simple-m24-n16": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "24",
+        "--spec-ngram-simple-size-n", "16",
+    ],
+    "ngram-simple-m24-n24": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "24",
+        "--spec-ngram-simple-size-n", "24",
+    ],
+    # n6 (157.4) beat n12 (135.9) and n16 (121.8), so the peak is below 12.
+    "ngram-simple-m24-n3": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "24",
+        "--spec-ngram-simple-size-n", "3",
+    ],
+    "ngram-simple-m24-n4": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "24",
+        "--spec-ngram-simple-size-n", "4",
+    ],
+    "ngram-simple-m24-n5": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "24",
+        "--spec-ngram-simple-size-n", "5",
+    ],
+    "ngram-simple-m24-n7": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "24",
+        "--spec-ngram-simple-size-n", "7",
+    ],
+    "ngram-simple-m24-n8": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "24",
+        "--spec-ngram-simple-size-n", "8",
+    ],
+    # Cross the two good knobs once the n peak is known.
+    "ngram-simple-m28-n6": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "28",
+        "--spec-ngram-simple-size-n", "6",
+    ],
+    "ngram-simple-m32-n6": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "32",
+        "--spec-ngram-simple-size-n", "6",
+    ],
+    # m32-n6 (171.9) beat m24-n6 (157.3) while m28-n6 (96.4) collapsed, so the
+    # response to m is discontinuous -- step through it rather than interpolate.
+    "ngram-simple-m30-n6": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "30",
+        "--spec-ngram-simple-size-n", "6",
+    ],
+    "ngram-simple-m34-n6": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "34",
+        "--spec-ngram-simple-size-n", "6",
+    ],
+    "ngram-simple-m36-n6": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "36",
+        "--spec-ngram-simple-size-n", "6",
+    ],
+    "ngram-simple-m40-n6": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "40",
+        "--spec-ngram-simple-size-n", "6",
+    ],
+    "ngram-simple-m48-n6": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "48",
+        "--spec-ngram-simple-size-n", "6",
+    ],
+    "ngram-simple-m64-n6": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "64",
+        "--spec-ngram-simple-size-n", "6",
+    ],
+    "ngram-simple-m32-n5": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "32",
+        "--spec-ngram-simple-size-n", "5",
+    ],
+    "ngram-simple-m32-n7": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "32",
+        "--spec-ngram-simple-size-n", "7",
+    ],
+    # m48-n6 (197.1) >> m48-n12 default (84.2): size_n, not size_m, is the lever.
+    # m64-n6 collapsed to 34%, so the peak is bracketed by m48..m60.
+    "ngram-simple-m44-n6": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "44",
+        "--spec-ngram-simple-size-n", "6",
+    ],
+    "ngram-simple-m52-n6": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "52",
+        "--spec-ngram-simple-size-n", "6",
+    ],
+    "ngram-simple-m56-n6": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "56",
+        "--spec-ngram-simple-size-n", "6",
+    ],
+    "ngram-simple-m60-n6": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "60",
+        "--spec-ngram-simple-size-n", "6",
+    ],
+    "ngram-simple-m48-n5": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "48",
+        "--spec-ngram-simple-size-n", "5",
+    ],
+    "ngram-simple-m48-n7": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "48",
+        "--spec-ngram-simple-size-n", "7",
+    ],
+    "ngram-simple-m48-n8": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "48",
+        "--spec-ngram-simple-size-n", "8",
+    ],
+    # n sweep on REASONING text (thinking on). The n6 optimum was tuned on
+    # copy-heavy code with thinking off, and reasoning output repeats far less,
+    # so the lookup length that pays can differ. n4 is below the existing n5/n6
+    # anchors; n10/n12 bracket the default (12) from below.
+    "ngram-simple-m48-n4": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "48",
+        "--spec-ngram-simple-size-n", "4",
+    ],
+    "ngram-simple-m48-n10": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "48",
+        "--spec-ngram-simple-size-n", "10",
+    ],
+    "ngram-simple-m48-n12": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "48",
+        "--spec-ngram-simple-size-n", "12",
+    ],
+    # m48-n6 is the peak (196.7-197.1). These hold it and move one other knob.
+    # Verify batch is draft+1 = 49 rows, so -ub must stay above it.
+    "ngram48n6-ub64": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "48",
+        "--spec-ngram-simple-size-n", "6", "-ub", "64",
+    ],
+    "ngram48n6-ub256": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "48",
+        "--spec-ngram-simple-size-n", "6", "-ub", "256",
+    ],
+    "ngram48n6-b1024": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "48",
+        "--spec-ngram-simple-size-n", "6", "-b", "1024", "-ub", "512",
+    ],
+    "ngram48n6-h2": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "48",
+        "--spec-ngram-simple-size-n", "6", "--spec-ngram-simple-min-hits", "2",
+    ],
+    # Typed spec types run as one comma list, but the dispatcher chains them as
+    # failover and the ledger's arm rules allow one type per arm, so no combined
+    # arm is declared here.
+    "ngram46n6": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "46",
+        "--spec-ngram-simple-size-n", "6",
+    ],
+    "ngram50n6": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "50",
+        "--spec-ngram-simple-size-n", "6",
+    ],
+    "ngram48n6-ub96": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "48",
+        "--spec-ngram-simple-size-n", "6", "-ub", "96",
+    ],
+    "ngram48n6-ub160": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "48",
+        "--spec-ngram-simple-size-n", "6", "-ub", "160",
+    ],
+    "ngram48n6-ub192": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "48",
+        "--spec-ngram-simple-size-n", "6", "-ub", "192",
+    ],
+    "ngram48n6-b768ub192": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "48",
+        "--spec-ngram-simple-size-n", "6", "-b", "768", "-ub", "192",
+    ],
+    "ngram54n6": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "54",
+        "--spec-ngram-simple-size-n", "6",
+    ],
+    "ngram58n6": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "58",
+        "--spec-ngram-simple-size-n", "6",
+    ],
+    "ngram48n6-nohits": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "48",
+        "--spec-ngram-simple-size-n", "6", "--spec-ngram-simple-min-hits", "1",
+    ],
+    # At temperature 0 the sampler is still a chain (penalties -> top-k ->
+    # top-p -> min-p -> ... -> dist) run per drafted row over 248320 logits.
+    # Collapse it to argmax server-wide and see whether the per-round host
+    # cost moves.
+    "ngram48n6-greedy": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "48",
+        "--spec-ngram-simple-size-n", "6",
+        "--top-k", "1", "--top-p", "1.0", "--min-p", "0.0", "--repeat-penalty", "1.0",
+    ],
+    # The other two ngram implementations take the same size_m/size_n shape.
+    # ngram-map-k4v is a hash-map matcher; ngram-mod picks a variable-length
+    # n-gram within [n-min, n-max] using an n-match lookup.
+    "mapk4v-m48n6": [
+        "--spec-type", "ngram-map-k4v",
+        "--spec-ngram-map-k4v-size-n", "6", "--spec-ngram-map-k4v-size-m", "48",
+    ],
+    "mapk4v-m48n8": [
+        "--spec-type", "ngram-map-k4v",
+        "--spec-ngram-map-k4v-size-n", "8", "--spec-ngram-map-k4v-size-m", "48",
+    ],
+    "mod-m48n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "6", "--spec-ngram-mod-n-max", "48",
+        "--spec-ngram-mod-n-min", "6",
+    ],
+    "mod-m48n12": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "12", "--spec-ngram-mod-n-max", "48",
+        "--spec-ngram-mod-n-min", "12",
+    ],
+    # mod-m48n6 (match=6, max=48, min=6) is the best ngram arm on reasoning text
+    # (56.4 tok/s, 23.4% accept). Unlike ngram-simple, mod picks a variable-length
+    # match-out length in [n-min, n-max] using an n-match lookup, so the three
+    # knobs are semi-independent: one-at-a-time around the anchor first, then two
+    # crosses. n-match is the lookup length (the analogue of simple's size_n, the
+    # proven lever); n-max bounds the draft; n-min floors the repeat considered.
+    "mod-match4-m48n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "4", "--spec-ngram-mod-n-max", "48",
+        "--spec-ngram-mod-n-min", "6",
+    ],
+    # FIDELITY CAVEAT: the fork's server default is temp=0.2 (common/arg.cpp:1398),
+    # NOT greedy, so spec-vs-none output is not guaranteed identical and the
+    # lossless-decode premise only holds with --temp 0. A greedy baseline arm
+    # cannot be expressed here: check_measurement keys "speculation off" on the
+    # literal arm name "none" (main(): expect_spec = spec != "none"), so any
+    # "none-<something>" arm fails with "no drafts were issued". Pin greedy by
+    # adding --temp 0 to BOTH arms once that check stops keying on the name.
+    "mod-match8-m48n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "8", "--spec-ngram-mod-n-max", "48",
+        "--spec-ngram-mod-n-min", "6",
+    ],
+    "mod-match12-m48n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "12", "--spec-ngram-mod-n-max", "48",
+        "--spec-ngram-mod-n-min", "6",
+    ],
+    "mod-m24n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "6", "--spec-ngram-mod-n-max", "24",
+        "--spec-ngram-mod-n-min", "6",
+    ],
+    "mod-m32n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "6", "--spec-ngram-mod-n-max", "32",
+        "--spec-ngram-mod-n-min", "6",
+    ],
+    "mod-m64n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "6", "--spec-ngram-mod-n-max", "64",
+        "--spec-ngram-mod-n-min", "6",
+    ],
+    "mod-min12-m48n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "6", "--spec-ngram-mod-n-max", "48",
+        "--spec-ngram-mod-n-min", "12",
+    ],
+    "mod-min24-m48n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "6", "--spec-ngram-mod-n-max", "48",
+        "--spec-ngram-mod-n-min", "24",
+    ],
+    # Crosses: short lookup with a short draft, long lookup with a long draft.
+    "mod-match4-m24n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "4", "--spec-ngram-mod-n-max", "24",
+        "--spec-ngram-mod-n-min", "6",
+    ],
+    "mod-match8-m64n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "8", "--spec-ngram-mod-n-max", "64",
+        "--spec-ngram-mod-n-min", "6",
+    ],
+    # Task-2 cross: n-match {7,9,10} x n-max {48,64,96}, n-min 6. n-match=8 and
+    # n-max=48/64 already exist above; the rest are added here so the grid is
+    # complete in one --runs command. NOTE: on a SHARED server reps 2+ measure the
+    # drafter copying its own previous, deterministic output, which is not a
+    # per-turn rate -- judge these on the FIRST rep of each fresh server.
+    "mod-match7-m48n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "7", "--spec-ngram-mod-n-max", "48",
+        "--spec-ngram-mod-n-min", "6",
+    ],
+    "mod-match7-m64n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "7", "--spec-ngram-mod-n-max", "64",
+        "--spec-ngram-mod-n-min", "6",
+    ],
+    "mod-match7-m96n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "7", "--spec-ngram-mod-n-max", "96",
+        "--spec-ngram-mod-n-min", "6",
+    ],
+    "mod-match8-m96n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "8", "--spec-ngram-mod-n-max", "96",
+        "--spec-ngram-mod-n-min", "6",
+    ],
+    "mod-match9-m48n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "9", "--spec-ngram-mod-n-max", "48",
+        "--spec-ngram-mod-n-min", "6",
+    ],
+    "mod-match9-m64n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "9", "--spec-ngram-mod-n-max", "64",
+        "--spec-ngram-mod-n-min", "6",
+    ],
+    "mod-match9-m96n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "9", "--spec-ngram-mod-n-max", "96",
+        "--spec-ngram-mod-n-min", "6",
+    ],
+    "mod-match10-m48n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "10", "--spec-ngram-mod-n-max", "48",
+        "--spec-ngram-mod-n-min", "6",
+    ],
+    "mod-match10-m64n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "10", "--spec-ngram-mod-n-max", "64",
+        "--spec-ngram-mod-n-min", "6",
+    ],
+    "mod-match10-m96n6": [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "10", "--spec-ngram-mod-n-max", "96",
+        "--spec-ngram-mod-n-min", "6",
+    ],
+    # Trace verbosity (4) prints the fork's per-round t_begin/t_draft/t_accept
+    # bracket (speculative.cpp), which is the only zero-code way to split the
+    # round between drafting and verify.
+    "ngram48n6-trace": [
+        "--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "48",
+        "--spec-ngram-simple-size-n", "6", "-lv", "4",
+    ],
     # Require more evidence before proposing, so fewer drafts are wasted.
     "ngram-simple-h2": [
         "--spec-type", "ngram-simple", "--spec-ngram-simple-min-hits", "2",
@@ -209,6 +552,10 @@ class Result:
     accepted: int = 0
     acceptance_pct: float = 0.0
     sample: str = ""
+    reps: int = 1
+    n_used: int = 0
+    cv_pct: float = 0.0
+    mde_pct: float = 0.0
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -248,6 +595,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ctx", type=int, default=32768)
     parser.add_argument("--runs", default="none,ngram-mod")
     parser.add_argument("--n-predict", type=int, default=400)
+    parser.add_argument(
+        "--reps",
+        type=int,
+        default=1,
+        help="repeat each arm against its running server; median TG is reported "
+             "with CV/MDE. Reps share the server, so log-derived draft counts "
+             "are cumulative and acceptance is total/total.",
+    )
     parser.add_argument(
         "--thinking",
         choices=["off", "on"],
@@ -306,48 +661,73 @@ def main(argv: list[str] | None = None) -> int:
             # Chat endpoint: this fork returns a `timings` block on
             # /v1/chat/completions, so the numbers stay engine-side. Routed
             # through Client.chat so the derived timeout applies.
-            body = client.chat(
-                [{"role": "user", "content": PROMPT.format(module=MODULE)}],
-                max_tokens=args.n_predict,
-                extra={
-                    # Thinking off, deliberately. This benchmark is about
-                    # copy-heavy *output*, and Bonsai reasons by default: the
-                    # first run spent all 400 tokens thinking and returned empty
-                    # content, so the copied-code workload being measured never
-                    # happened. ngram drafting matches generated text against
-                    # the context, so reasoning prose is precisely the case
-                    # where it cannot pay.
-                    "chat_template_kwargs": {"enable_thinking": args.thinking == "on"},
-                },
-            )
-            timings = Timings.from_response(body, 0.0)
-            # This read used to be `body.get("content")`, a key that does not
-            # exist on a chat-completions response, so the sample was always
-            # empty -- the one field that would have made the empty-content
-            # failure visible in the artefact.
-            content = (body["choices"][0].get("message") or {}).get("content") or ""
+            tgs: list[float] = []
+            pps: list[float] = []
+            walls: list[float] = []
+            first_content = ""
+            for rep in range(args.reps):
+                body = client.chat(
+                    [{"role": "user", "content": PROMPT.format(module=MODULE)}],
+                    max_tokens=args.n_predict,
+                    extra={
+                        # Thinking off, deliberately. This benchmark is about
+                        # copy-heavy *output*, and Bonsai reasons by default: the
+                        # first run spent all 400 tokens thinking and returned empty
+                        # content, so the copied-code workload being measured never
+                        # happened. ngram drafting matches generated text against
+                        # the context, so reasoning prose is precisely the case
+                        # where it cannot pay.
+                        "chat_template_kwargs": {"enable_thinking": args.thinking == "on"},
+                    },
+                )
+                timings = Timings.from_response(body, 0.0)
+                # This read used to be `body.get("content")`, a key that does not
+                # exist on a chat-completions response, so the sample was always
+                # empty -- the one field that would have made the empty-content
+                # failure visible in the artefact. With thinking ON the answer
+                # lives in `reasoning_content` and `content` is legitimately empty
+                # for the whole budget, so accept either, and never both empty.
+                message = body["choices"][0].get("message") or {}
+                content = message.get("content") or ""
+                reasoning = message.get("reasoning_content") or ""
+                visible = content or reasoning
+                drafts, accepted = parse_draft_stats(log)
+                # Refuse to record a run that measured nothing. `ok` used to default
+                # True, so a thinking-only completion was written out as a
+                # successful measurement with a real-looking rate.
+                check_measurement(
+                    timings,
+                    content=visible,
+                    expect_content=True,
+                    drafts=drafts,
+                    expect_spec=spec != "none",
+                )
+                tgs.append(timings.predicted_per_second)
+                pps.append(timings.prompt_per_second)
+                walls.append(timings.wall_ms)
+                if rep == 0:
+                    first_content = visible
+
+            # Reps share one server, so draft counts in the log are cumulative:
+            # acceptance is total-accepted / total-drafted over every rep, not a
+            # per-rep mean.
             drafts, accepted = parse_draft_stats(log)
-            # Refuse to record a run that measured nothing. `ok` used to default
-            # True, so a thinking-only completion was written out as a
-            # successful measurement with a real-looking rate.
-            check_measurement(
-                timings,
-                content=content,
-                expect_content=True,
-                drafts=drafts,
-                expect_spec=spec != "none",
-            )
+            stats = summarize(tgs)
             result = Result(
                 spec=spec,
-                tg_tokens_per_second=round(timings.predicted_per_second, 2),
-                pp_tokens_per_second=round(timings.prompt_per_second, 2),
+                tg_tokens_per_second=stats["median"],
+                pp_tokens_per_second=round(statistics.median(pps), 2),
                 predicted_n=timings.predicted_n,
                 prompt_n=timings.prompt_n,
-                wall_ms=round(timings.wall_ms, 1),
+                wall_ms=round(statistics.median(walls), 1),
                 drafts=drafts,
                 accepted=accepted,
                 acceptance_pct=round(100 * accepted / drafts, 1) if drafts else 0.0,
-                sample=content[:160].replace("\n", " "),
+                sample=first_content[:160].replace("\n", " "),
+                reps=args.reps,
+                n_used=int(stats["n"]),
+                cv_pct=stats["cv_pct"],
+                mde_pct=stats["mde_pct"],
             )
             results.append(result)
             print(
@@ -355,7 +735,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"TG {result.tg_tokens_per_second:>6.1f} tok/s  "
                 f"predicted {result.predicted_n:>4}  "
                 f"drafts {drafts:>5} accepted {accepted:>5}"
-                f"{f'  ({result.acceptance_pct}%)' if drafts else ''}",
+                f"{f'  ({result.acceptance_pct}%)' if drafts else ''}"
+                f"  n={result.n_used} CV {result.cv_pct:.1f}% MDE {result.mde_pct:.1f}%",
                 flush=True,
             )
         except Exception as exc:  # noqa: BLE001
