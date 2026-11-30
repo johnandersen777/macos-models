@@ -1,4 +1,4 @@
-# Agent guide — making Ternary-Bonsai faster on this box
+# Agent guide — local models on this box
 
 Routing, not a manual. Goal: **run the `pi` coding agent at the full
 `CTX_SIZE=262144` with reasoning ON, at the highest tok/s achievable**, measured
@@ -11,24 +11,26 @@ below is the rollback and measurement control; it is not the new headline.
 
 ## Inkling / inkspren (current product)
 
-Production is moving to `inkspren serve` serving **`inkling-2-mini`** over
-Anthropic Messages. Bonsai/llama.cpp stays as rollback/control. Plan:
+Production is `inkspren serve` serving **`inkling-2-mini`** over Anthropic
+Messages. Bonsai/llama.cpp stays as rollback/control. Plan:
 [docs/plans/0001-inkling-rocm.md](docs/plans/0001-inkling-rocm.md).
 
 | | |
 |---|---|
-| Unit | `scripts/systemd/local-models-inkling.service` — committed, **not installed** until cutover |
-| Port | `12434` production; `8899` bring-up (`scripts/run_inkspren.sh`) |
+| Unit | `local-models-inkling.service` — installed, enabled, active on `:12434` |
+| Port | `12434` production; `8899` only with `INKSPREN_PORT=8899` |
 | Readiness | `GET /v1/models` contains `inkling-2-mini`; **no `/health`, no `/props`** |
 | Launchers | `scripts/inkling-claude`, `scripts/inkling-pi`, `scripts/run_inkspren.sh` |
 | Switch | `scripts/local-models-use inkling|bonsai` (one 16 GB card, one engine) |
 | Status | `./scripts/modelscope status` — engine, model, port, PID, ctx, readiness source |
 
+- Measured load: ROCm load 9.0 s, ready 14.1 s, **12.24 GiB VRAM idle**
+  (weights + KV8 + DFlash2), 3.68 GiB headroom.
 - The 262K window is real, but `serve` rejects `input >= ctx`; keep the prompt
   **strictly under `CTX_SIZE`**.
 - **No Inkling tok/s number is settled.** `bench/inkling.py` and
-  `bench/bench_inkling.py` are planned, not landed. Do not present Bonsai
-  numbers as Inkling baselines, or vice versa.
+  `bench/bench_inkling.py` have landed but no 262K measurement has run. Do not
+  present Bonsai numbers as Inkling baselines, or vice versa.
 - Inkling and Bonsai cannot share the card. Switch units; never `pkill` a
   process just because it is not the engine you expected.
 

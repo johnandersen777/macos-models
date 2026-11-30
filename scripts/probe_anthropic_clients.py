@@ -16,6 +16,8 @@ from __future__ import annotations
 import argparse
 import json
 import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -24,6 +26,7 @@ SECRET_HEADERS = {"authorization", "x-api-key", "anthropic-api-key"}
 
 class Handler(BaseHTTPRequestHandler):
     outdir = Path("bench/results")
+    forward = ""
     count = 0
 
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003
@@ -75,6 +78,9 @@ class Handler(BaseHTTPRequestHandler):
             + "\n"
         )
         print(f"[probe] captured {path} ({length} bytes)")
+        if self.forward:
+            self._forward(raw)
+            return
         self._send(
             200,
             {
@@ -89,13 +95,47 @@ class Handler(BaseHTTPRequestHandler):
             },
         )
 
+    def _forward(self, raw: bytes) -> None:
+        """Pass the request to a live server and relay its response."""
+        url = self.forward.rstrip("/") + self.path
+        headers = {
+            key: value
+            for key, value in self.headers.items()
+            if key.lower() not in {"host", "content-length", "connection"}
+        }
+        request = urllib.request.Request(url, data=raw, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=600) as response:
+                body = response.read()
+                status = response.status
+                ctype = response.headers.get("content-type", "application/json")
+        except urllib.error.HTTPError as exc:
+            body = exc.read()
+            status = exc.code
+            ctype = exc.headers.get("content-type", "application/json")
+        except Exception as exc:  # noqa: BLE001 - relay the failure to the client
+            body = json.dumps({"error": {"type": "api_error", "message": str(exc)}}).encode()
+            status = 502
+            ctype = "application/json"
+        self.send_response(status)
+        self.send_header("content-type", ctype)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--port", type=int, default=19000)
     parser.add_argument("--outdir", type=Path, default=Path("bench/results"))
+    parser.add_argument(
+        "--forward",
+        default="",
+        help="optional server base URL; requests are logged then forwarded",
+    )
     args = parser.parse_args()
     Handler.outdir = args.outdir
+    Handler.forward = args.forward
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     print(f"probe listening on http://127.0.0.1:{args.port} -> {args.outdir}")
     server.serve_forever()

@@ -1,6 +1,6 @@
 # 0001 — Inkling 2 Mini on inkspren (ROCm)
 
-**Status:** active · **Date:** 2026-11-30 · **Branch:** `inkling-rocm`
+**Status:** production · **Cutover:** 2026-11-29 · **Date:** 2026-11-30 · **Branch:** `inkling-rocm`
 
 **Repos:** parent `johnandersen777/macos-models`; submodule `inkspren` pin `1d3c23b`
 (upstream `orual/inkspren`). Parent repo owns all integration scripts, patches,
@@ -159,9 +159,14 @@ Falsifier: any SHA mismatch or size mismatch.
 scripts/run_inkspren.sh
 # -> serve --model iq3 --ctx 262144 --max-tokens 16384
 #    --profile fast --loopcd hidden --drafter auto
-#    --active-requests 1 --parking-ram-mib 4096 --parking-sessions 1
+#    --active-requests 1 --parking-ram-mib 2048 --parking-sessions 1
 #    --parking-device-after 60 --port 8899
 ```
+
+Measured 2026-11-29: ROCm load 9.0 s, ready 14.1 s, **12.24 GiB VRAM idle**
+(11.24 GB packed weights resident, no expert staging; DFlash2 549.3 MiB).
+Short text turns returned `ok` in ~0.3–0.4 s. Production cutover then moved the
+same server to `:12434` under `local-models-inkling.service`.
 
 - Readiness: `curl -fsS http://127.0.0.1:8899/v1/models`.
 - Probe text, SSE, tool call, `cache_control`, and a 240K-input request.
@@ -253,8 +258,8 @@ git diff --check
 
 ## 9. Acceptance gates
 
-- [ ] All five assets present, SHA-256 verified.
-- [ ] Build + `ldd` clean; `cargo test -p inkspren-serve` green with new fixtures.
+- [x] All five assets present, SHA-256 verified.
+- [x] Build + `ldd` clean; `cargo test -p inkspren-serve` green with new fixtures.
 - [ ] 240K-input + 16K-output serve request completes; VRAM peak recorded.
 - [ ] Real Claude Code turn and real pi turn with tools; zero 400s.
 - [ ] Turn-2 prefix reuse shows measurable TTFT drop vs cold prefill.

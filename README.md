@@ -42,7 +42,7 @@ model server backs both agents.
 
 ## Inkling 2 Mini (inkspren backend)
 
-The alternate production backend — Anthropic Messages natively, no switchyard.
+The production backend — Anthropic Messages natively, no switchyard.
 Plan and decisions: [docs/plans/0001-inkling-rocm.md](docs/plans/0001-inkling-rocm.md).
 Bonsai/llama.cpp below stays as the rollback and measurement control.
 
@@ -50,7 +50,7 @@ Bonsai/llama.cpp below stays as the rollback and measurement control.
 |---|---|
 | Engine | `inkspren serve` (`inkspren/target/release/inkspren`) |
 | Model id | `inkling-2-mini` |
-| Port | `12434` production after cutover; `8899` bring-up and client-launcher default |
+| Port | `12434` production; `8899` only with `INKSPREN_PORT=8899` |
 | Readiness | `GET /v1/models` lists `inkling-2-mini` — there is **no `/health` or `/props`** |
 | API | Anthropic Messages `/v1/messages` |
 | Window | `CTX_SIZE=262144`; `serve` rejects `input >= ctx`, so the prompt must be **strictly smaller than ctx** |
@@ -65,17 +65,15 @@ scripts/build_inkspren.sh                # applies patches/, native ROCm build
 Launch and probe:
 
 ```bash
-scripts/run_inkspren.sh                  # server only, :8899, ctx 262144
-scripts/inkling_ready.sh 8899 600        # poll /v1/models; INKLING_SMOKE=1 adds a 1-token request
-scripts/inkling-claude                   # Claude Code -> :8899, model inkling-2-mini
-scripts/inkling-pi "explain this repo"   # pi -> :8899, model inkling-2-mini
+scripts/run_inkspren.sh                  # server only, :12434, ctx 262144
+scripts/inkling_ready.sh 12434 600       # poll /v1/models; INKLING_SMOKE=1 adds a 1-token request
+scripts/inkling-claude                   # Claude Code -> :12434, model inkling-2-mini
+scripts/inkling-pi "explain this repo"   # pi -> :12434, model inkling-2-mini
 ```
 
-Production switch (units installed; one 16 GB card means one engine at a time):
+Production switch (both units installed; one 16 GB card means one engine at a time):
 
 ```bash
-sudo install -m 644 scripts/systemd/local-models-inkling.service /etc/systemd/system/
-sudo systemctl daemon-reload
 scripts/local-models-use inkling         # disables Bonsai, enables inkspren on :12434
 scripts/local-models-use bonsai          # rollback
 ```
