@@ -5,7 +5,7 @@
 #   INKLING_SMOKE=1 also sends a 1-token Messages request to prove inference.
 set -euo pipefail
 
-PORT="${1:-${INKSPREN_PORT:-8899}}"
+PORT="${1:-${INKSPREN_PORT:-12434}}"
 TIMEOUT="${2:-600}"
 URL="http://127.0.0.1:$PORT/v1/models"
 

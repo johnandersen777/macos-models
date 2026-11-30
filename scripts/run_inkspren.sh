@@ -10,7 +10,7 @@ SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 REPO_DIR="$(cd "$(dirname "$SELF")/.." && pwd)"
 
 BIN="${INKSPREN_BIN:-$REPO_DIR/inkspren/target/release/inkspren}"
-PORT="${INKSPREN_PORT:-8899}"
+PORT="${INKSPREN_PORT:-12434}"
 MODEL="${INKLING_MODEL:-iq3}"
 CTX_SIZE="${CTX_SIZE:-262144}"
 MAX_TOKENS="${MAX_TOKENS:-16384}"

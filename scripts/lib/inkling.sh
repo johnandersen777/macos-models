@@ -4,7 +4,7 @@
 # switchyard, while Inkling is Anthropic-native and loopback-only.
 set -euo pipefail
 
-INKSPREN_PORT="${INKSPREN_PORT:-8899}"
+INKSPREN_PORT="${INKSPREN_PORT:-12434}"
 INKSPREN_LOG="${INKSPREN_LOG:-/tmp/inkspren.log}"
 INKSPREN_START_TIMEOUT="${INKSPREN_START_TIMEOUT:-900}"
 STATE_DIR="${STATE_DIR:-$REPO_DIR/.state}"
