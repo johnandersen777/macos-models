@@ -420,6 +420,15 @@ BENCH_BIN=./llama.cpp/build/bin/llama-server \
 Ranked by (expected gain x probability) / effort. Sources are worth reading
 before re-deriving any of this.
 
+**Inkling 2 Mini — parallel backend, separate measurement budget.** Land
+`patches/0001-inkling-serve-client-compat.patch` (field allowlist and
+`Request.effort` mapping) so real Claude Code and pi bodies stop 400ing, then
+measure KV8/KV4 VRAM and wall-clock tok/s at `--ctx 262144` with the pending
+`bench/bench_inkling.py`. No Inkling tok/s number is settled. Readiness is
+`/v1/models` id `inkling-2-mini`, not `/props`; quantised KV uses `run`, while
+`bench` is FP16-only at <=131072. Do not read Bonsai kernel gains as an Inkling
+baseline.
+
 **Read `docs/decode-budget.md` first.** It re-derives the decode budget from
 the traces already on disk and corrects two premises this list used to rest on:
 

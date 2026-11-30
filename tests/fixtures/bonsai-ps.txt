@@ -1,0 +1,1 @@
+31337 300 20.4 /home/johnandersen777/prism-llama.cpp/rocm/llama-server --port 12434 --model /home/johnandersen777/src/johnandersen777/local-models/models/Ternary-Bonsai-2-27B-PQ2_0.gguf -fa on -ngl 99 --jinja

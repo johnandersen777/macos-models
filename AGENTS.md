@@ -6,6 +6,32 @@ by `examples/pi-sdk/bench_pi.ts`. The full window is the point — capping the
 context to buy speed is not a win here, it is a different product. Reasoning-off
 results are controls, never headlines.
 
+**For the current product, read the Inkling section next.** The Bonsai material
+below is the rollback and measurement control; it is not the new headline.
+
+## Inkling / inkspren (current product)
+
+Production is moving to `inkspren serve` serving **`inkling-2-mini`** over
+Anthropic Messages. Bonsai/llama.cpp stays as rollback/control. Plan:
+[docs/plans/0001-inkling-rocm.md](docs/plans/0001-inkling-rocm.md).
+
+| | |
+|---|---|
+| Unit | `scripts/systemd/local-models-inkling.service` — committed, **not installed** until cutover |
+| Port | `12434` production; `8899` bring-up (`scripts/run_inkspren.sh`) |
+| Readiness | `GET /v1/models` contains `inkling-2-mini`; **no `/health`, no `/props`** |
+| Launchers | `scripts/inkling-claude`, `scripts/inkling-pi`, `scripts/run_inkspren.sh` |
+| Switch | `scripts/local-models-use inkling|bonsai` (one 16 GB card, one engine) |
+| Status | `./scripts/modelscope status` — engine, model, port, PID, ctx, readiness source |
+
+- The 262K window is real, but `serve` rejects `input >= ctx`; keep the prompt
+  **strictly under `CTX_SIZE`**.
+- **No Inkling tok/s number is settled.** `bench/inkling.py` and
+  `bench/bench_inkling.py` are planned, not landed. Do not present Bonsai
+  numbers as Inkling baselines, or vice versa.
+- Inkling and Bonsai cannot share the card. Switch units; never `pkill` a
+  process just because it is not the engine you expected.
+
 ## Where the binary comes from (read this before believing any number)
 
 `resolve_llamacpp_bin` now prefers **a locally-built fork** over the PrismML
@@ -228,12 +254,15 @@ the process was still alive holding 7 GB of VRAM.
 
 ## Safety rules
 
-- **The GPU is the user's.** No `llama-server`, `llama-bench`, `llama-cli` or
-  benchmark unless explicitly asked. `modelscope status` only reads `/props`
-  from a server that is already up.
-- **Never kill a `llama-server` before classifying it.** `:12434` is the
-  production model; a `--no-warmup` server on 18100-18300 burning CPU is a bench
-  run in flight, possibly another agent's. A naive sweep calls both "stray".
+- **The GPU is the user's.** No `llama-server`, `llama-bench`, `llama-cli`,
+  `inkspren serve` or benchmark unless explicitly asked. `modelscope status` only
+  reads `/props` (Bonsai), `/v1/models` (Inkling) or `/health` from a server that
+  is already up.
+- **Never kill a `llama-server` or `inkspren serve` before classifying it.**
+  `:12434` is the production port; `:8899` is the Inkling bring-up port and may
+  be another agent's load test. A `--no-warmup` server on 18100-18300 burning
+  CPU is a bench run in flight, possibly another agent's. A naive sweep calls
+  both "stray".
 - 16 GB card, 7.21 GB of weights: two VRAM-allocating processes at once surfaces
   as an opaque allocation error, not a clear message. `local-models.service` is
   enabled but often inactive — do not hand-run `run_llamacpp.sh` while it is up.

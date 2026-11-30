@@ -30,8 +30,8 @@ output, Bonsai speed parity, per-request sampling beyond `temperature/top_k/top_
 | Nix | unusable as user: `nix store ping` → `Permission denied` on `/nix/store/.links` | command |
 | Build toolchain | cargo 1.99.1, hipcc 7.2.1 (`/opt/rocm/bin/hipcc`) | commands |
 | Runtime libs | `/opt/rocm-7.2.1/lib` already in ldconfig | `ldconfig` |
-| Inkspren binary | not built | `target/release` absent |
-| Existing Inkling files | `mmproj-F16.gguf` 639,348,160 B; llama.cpp-only `dspark-*.gguf` | `models/inkling-2-mini` |
+| Inkspren binary | built: `inkspren/target/release/inkspren` (~65 MB) | `ls -l` |
+| Existing Inkling files | asset cache populated (`models/inkling-2-mini/assets`: IQ3, mmproj, DFlash2, DSpark, shortlist + `manifest.json`); top-level `mmproj-F16.gguf` / `dspark-*.gguf` remain | `ls`, `manifest.json` |
 | Orphan partial | 12.35 GB incomplete `Inkling-2-Mini-UD-Q3_K_XL.gguf` under `.cache/huggingface/download/` | leave untouched |
 
 ### KV budget at full window
@@ -105,6 +105,7 @@ Patch targets, carried as `patches/0001-inkling-serve-client-compat.patch`:
 - `crates/inkspren-serve/src/lib.rs` — allowlist, `Request.effort`, decode, tests
 - `crates/inkspren-serve/src/tools.rs` — tool keys, history thinking blocks
 - `crates/inkspren-gpu/src/serve/mod.rs`, `concurrent.rs` — effort preamble
+- `crates/inkspren-gpu/src/serve/prefix.rs` — test fixture gains the new `effort` field
 
 ## 6. Phases
 
@@ -217,10 +218,10 @@ scripts/local-models-use bonsai     # rollback
 | `scripts/local-models-use` | safe Bonsai ↔ Inkling switch |
 | `scripts/systemd/local-models-inkling.service` | production unit |
 | `patches/0001-inkling-serve-client-compat.patch` | server-side API widening |
-| `scripts/lib/common.sh` | `MODEL_BACKEND` dispatch; Bonsai paths unchanged |
+| `scripts/lib/inkling.sh` | shared launcher helpers for Inkling (separate from Bonsai `common.sh`) |
 | `scripts/modelscope` | backend-aware status; Inkling has no `/props`/`/health` |
-| `bench/inkling.py`, `bench/bench_inkling.py`, `bench/inkling_configs.py` | measurement |
-| `tests/test_inkling.py`, `tests/test_scripts.sh` | GPU-free gates |
+| `bench/inkling.py`, `bench/bench_inkling.py`, `bench/inkling_configs.py` | measurement (pending) |
+| `tests/test_modelscope.py`, `tests/test_scripts.py`, `tests/test_scripts.sh` | GPU-free gates |
 | `README.md`, `AGENTS.md`, `bench/*`, `docs/kernels.md` | operator + measurement docs |
 
 ## 8. Commit + push protocol

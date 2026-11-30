@@ -21,6 +21,16 @@ shown in `bench/README.md`.
 | Decode, 32K context | 25.1 tok/s (q4_0 KV) / **41.4** (f16 KV, <=64K) |
 | Decode, copy-heavy code edit | **147 tok/s** with ngram speculation (202.7 at `size_n=6`, thinking off; ~90-95 thinking on) |
 
+## Inkling 2 Mini — pending, no settled number
+
+This file remains Bonsai/llama.cpp measurements. Inkling 2 Mini (`inkspren
+serve`, Anthropic Messages) has **no settled tok/s number**: the wall-clock
+harness (`bench/inkling.py`, `bench/bench_inkling.py`,
+`bench/inkling_configs.py`) is planned in `docs/plans/0001-inkling-rocm.md` P6
+and has not landed. Do not quote a Bonsai row as an Inkling baseline.
+Readiness is `/v1/models` id `inkling-2-mini` (no `/health` or `/props`);
+quantised-KV arms use `run` (KV8/KV4), not `bench` (FP16-only at <=131072).
+
 ## ngram speculative decoding is the biggest lever, and it is free
 
 Bonsai 2 ships no draft model, so the model-draft speculative paths have

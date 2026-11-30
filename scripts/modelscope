@@ -7,9 +7,11 @@
 #   ./scripts/modelscope replicate A B [args]   run it again, judge both pairs
 #
 # `status` is read-only: it starts nothing, allocates no VRAM, and only reads
-# /props from a server that is already up. With none up it says so. It
-# classifies processes by configuration rather than calling every llama-server
-# "stray", because the production model on :12434 must survive a naive sweep.
+# /props, /v1/models and /health from a server that is already up. With none up
+# it says so. It classifies processes by configuration rather than calling every
+# llama-server "stray", because the production model on :12434 must survive a
+# naive sweep -- and an `inkspren serve` on :12434 or :8899 is also the user's
+# model, never a harness.
 #
 # `ab` reports a pair. It never refuses one: a refusal rule would have
 # suppressed the second pair that makes this repo's strongest result credible.
@@ -21,6 +23,7 @@ cd "$REPO_DIR"
 . "$REPO_DIR/scripts/lib/backend.sh"
 
 PORT="${LLAMACPP_PORT:-12434}"         # run_llamacpp.sh:55 (8080 is the embed server)
+INKLING_PORT="${INKSPREN_PORT:-8899}"  # run_inkspren.sh default; unit uses 12434 at cutover
 RESULTS="$REPO_DIR/bench/results"
 PAIRS="$RESULTS/pairs.jsonl"
 
@@ -47,11 +50,110 @@ usage: modelscope <command> [args]
 
 A and B are llama-server binaries; extra args go to bench.py. Both comparisons
 take minutes, not seconds -- run them in the background, never in the
-foreground of an agent turn.
+foreground of an agent turn. There is no inkspren/Inkling A/B arm: such an arg
+is rejected explicitly rather than run through the llama.cpp harness.
 
 A pair is always recorded, even below the MDE. To promote provisional ->
 settled you need a `replicate` that agrees, not a refusal.
 EOF
+}
+
+# ------------------------------------------------------------- probing ----
+#
+# Tests and dry runs can substitute fixtures for the two live inputs:
+#   MODELSCOPE_PS_FILE     rows in `ps -eo pid=,etimes=,pcpu=,args=` format
+#   MODELSCOPE_PROBE_DIR   <port>.props / <port>.models / <port>.health bodies
+# Unset means read the real machine. Nothing here starts a server.
+declare -A PROBE_CACHE=()
+
+probe_body() {
+    local port="$1" kind="$2" path key body
+    case "$kind" in
+        props)  path=/props ;;
+        models) path=/v1/models ;;
+        health) path=/health ;;
+        *)      return 0 ;;
+    esac
+    key="$port.$kind"
+    if [ -n "${PROBE_CACHE[$key]+x}" ]; then
+        printf '%s' "${PROBE_CACHE[$key]}"
+        return
+    fi
+    if [ -n "${MODELSCOPE_PROBE_DIR:-}" ]; then
+        body="$([ -f "$MODELSCOPE_PROBE_DIR/$key" ] && cat "$MODELSCOPE_PROBE_DIR/$key" || true)"
+    else
+        body="$(timeout 3 curl -sf -m 2 "http://127.0.0.1:$port$path" 2>/dev/null || true)"
+    fi
+    PROBE_CACHE[$key]="$body"
+    printf '%s' "$body"
+}
+
+# What is answering on a port: bonsai | inkspren | llama.cpp | none.
+# Inkling has no /props and no /health; /v1/models with id inkling-2-mini is
+# its readiness contract (scripts/inkling_ready.sh).
+endpoint_kind() {
+    local port="$1" body
+    [ "$port" = "?" ] && { echo none; return; }
+    body="$(probe_body "$port" props)"
+    if [ -n "$body" ]; then
+        if printf '%s' "$body" | grep -qi 'bonsai'; then echo bonsai
+        else echo llama.cpp; fi
+        return
+    fi
+    body="$(probe_body "$port" models)"
+    if [ -n "$body" ]; then
+        if printf '%s' "$body" | grep -q 'inkling-2-mini'; then echo inkspren
+        else echo llama.cpp; fi
+        return
+    fi
+    [ -n "$(probe_body "$port" health)" ] && { echo llama.cpp; return; }
+    echo none
+}
+
+models_of() {
+    local port="$1" body
+    [ "$port" = "?" ] && { echo "?"; return; }
+    body="$(probe_body "$port" models)"
+    [ -n "$body" ] || { echo "?"; return; }
+    printf '%s' "$body" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    print("?"); raise SystemExit
+items = data if isinstance(data, list) else (data.get("data") or data.get("models") or [])
+for item in items:
+    if isinstance(item, dict) and item.get("id"):
+        print(item["id"]); break
+else:
+    print("?")
+'
+}
+
+# Context is a process arg for both engines (`--ctx` for inkspren, `-c` /
+# `--ctx-size` for llama.cpp); unlike llama.cpp there is no JSON endpoint.
+ctx_of() {
+    local cmd="$1" value re
+    for re in '--ctx[= ]+[0-9]+' '--ctx-size[= ]+[0-9]+' \
+              '--context-size[= ]+[0-9]+' '(^| )-c[= ]+[0-9]+'; do
+        value="$(printf '%s\n' "$cmd" | grep -oE -- "$re" \
+            | grep -oE '[0-9]+$' | tail -1 || true)"
+        [ -n "$value" ] && { echo "$value"; return; }
+    done
+    echo "?"
+}
+
+process_rows() {
+    if [ -n "${MODELSCOPE_PS_FILE:-}" ]; then
+        cat "$MODELSCOPE_PS_FILE"
+    else
+        ps -eo pid=,etimes=,pcpu=,args=
+    fi
+}
+
+has_inkling_process() {
+    # No grep -q: it can SIGPIPE ps under pipefail while still matching.
+    process_rows | grep -E '[i]nkspren[[:space:]]+serve' >/dev/null
 }
 
 # ---------------------------------------------------------------- status ----
@@ -99,14 +201,14 @@ else:
 PY
 }
 
-# Ask the server on one port about itself. Reads only; never posts.
+# Ask the llama.cpp server on one port about itself. Reads only; never posts.
 props_of() {
     local port="$1" body
     if [ "$port" = "?" ]; then
         echo "(no --port in argv)"
         return
     fi
-    body="$(timeout 3 curl -sf -m 3 "http://127.0.0.1:$port/props" 2>/dev/null || true)"
+    body="$(probe_body "$port" props)"
     if [ -z "$body" ]; then
         echo ":$port no /props answer (port closed, or still loading)"
         return
@@ -129,7 +231,8 @@ print(f":{sys.argv[1]} {model} n_ctx={ctx}")
 #
 #   embedding     llama-embed.service on :8080, unrelated to this loop
 #   production    the launcher's own shape (--port $PORT, or -a/--alias):
-#                 THIS IS THE USER'S MODEL
+#                 THIS IS THE USER'S MODEL. The same applies to inkspren on
+#                 $PORT; an inkspren elsewhere is `inkling`, never a harness.
 #   harness       bench/llamacpp.py's shape: find_free_port(18100, 18300) plus
 #                 BASE's --no-warmup (bench/configs.py:34)
 #   unclassified  not a pattern this tool knows; report, change nothing
@@ -137,10 +240,14 @@ print(f":{sys.argv[1]} {model} n_ctx={ctx}")
 # "Stray" is never returned here -- it is reserved for an idle harness process,
 # which is the shape the 12.9 GB testing orphan had.
 classify() {
-    local cmd="$1" port="$2"
+    local cmd="$1" port="$2" engine="$3"
     case "$cmd" in
         *--embedding*|*--pooling*) echo embedding; return ;;
     esac
+    if [ "$engine" = inkspren ]; then
+        if [ "$port" = "$PORT" ]; then echo production; else echo inkling; fi
+        return
+    fi
     if [ "$port" = "$PORT" ] || printf '%s\n' "$cmd" | grep -qE -- ' (--alias|-a) '; then
         echo production
         return
@@ -162,11 +269,34 @@ elapsed() {
 }
 
 report_server() {
-    local pid="$1" etimes="$2" pcpu="$3" cmd="$4" port class advice
+    local pid="$1" etimes="$2" pcpu="$3" cmd="$4"
+    local port class advice engine model ctx ready kind
+
+    engine="llama.cpp"
+    case "$cmd" in *inkspren*) engine="inkspren" ;; esac
 
     port="$(printf '%s\n' "$cmd" | grep -oE -- '--port[= ]+[0-9]+' | grep -oE '[0-9]+$' | head -1 || true)"
     [ -n "$port" ] || port="?"
-    class="$(classify "$cmd" "$port")"
+    class="$(classify "$cmd" "$port" "$engine")"
+
+    if [ "$engine" = inkspren ]; then
+        model="$(models_of "$port")"
+        ctx="$(ctx_of "$cmd")"
+        kind="$(endpoint_kind "$port")"
+        if [ "$kind" = inkspren ]; then
+            ready="/v1/models (answered)"
+        else
+            ready="/v1/models (not answering)"
+        fi
+        case "$class" in
+            production) advice="inkspren Inkling server = the USER'S MODEL. Do not kill." ;;
+            *)          advice="inkspren Inkling server, configured/bring-up port. Do not kill; switch units." ;;
+        esac
+        printf '           pid %-7s %-8s cpu %-6s %-11s engine inkspren port :%-5s model %-14s ctx %-7s ready %s\n' \
+            "$pid" "$(elapsed "$etimes")" "$pcpu" "$class" "$port" "$model" "$ctx" "$ready"
+        printf '             -> %s\n' "$advice"
+        return
+    fi
 
     case "$class" in
         harness)
@@ -194,19 +324,30 @@ report_server() {
 servers() {
     local found=0 pid etimes pcpu cmd
     echo "servers    production port :$PORT; harness ports 18100-18300"
-    # ps only -- no lsof, and nothing is signalled.
+    if has_inkling_process || [ "$(endpoint_kind "$INKLING_PORT")" = inkspren ]; then
+        echo "           inkling port :$INKLING_PORT (readiness /v1/models; no /props or /health)"
+    fi
+    # ps only -- no lsof, and nothing is signalled. Both engines are scanned:
+    # an `inkspren serve` must never fall through the llama harness rules.
     while read -r pid etimes pcpu cmd; do
         [ -n "${pid:-}" ] || continue
         found=1
         report_server "$pid" "$etimes" "$pcpu" "$cmd"
-    done < <(ps -eo pid=,etimes=,pcpu=,args= | grep '[l]lama-server' || true)
+    done < <(process_rows | grep -E '[l]lama-server|[i]nkspren[[:space:]]+serve' || true)
     if [ "$found" -eq 0 ]; then
-        echo "           no llama-server running -- nothing to classify."
+        echo "           no llama-server or inkspren serve running -- nothing to classify."
         echo "           (an absent production server is not a stray hunt: :$PORT is simply down.)"
     fi
 }
 
 cmd_status() {
+    if [ "$(endpoint_kind "$PORT")" = inkspren ]; then
+        echo "engine     inkspren (Inkling 2 Mini) on :$PORT -- Bonsai roofline below is the rollback control"
+        echo
+    elif [ "$(endpoint_kind "$INKLING_PORT")" = inkspren ]; then
+        echo "engine     inkspren (Inkling 2 Mini) on :$INKLING_PORT -- Bonsai roofline below is unrelated"
+        echo
+    fi
     roofline
     echo
     servers
@@ -387,13 +528,27 @@ run_pair() {
     printf '%s\n%s\n' "$base_json" "$patch_json"
 }
 
+# ab/replicate drive bench/compare_bins.sh, which is llama.cpp-only. Do not
+# silently reinterpret an inkspren arg as a llama build: say so and stop.
+llama_arm_only() {
+    case " $* " in
+        *inkspren*|*Inkling*|*inkling*)
+            echo "modelscope: ab/replicate implement the llama.cpp bench harness only;" >&2
+            echo "            an inkspren/Inkling A/B arm is not implemented. Nothing ran." >&2
+            exit 2
+            ;;
+    esac
+}
+
 cmd_ab() {
     [ $# -ge 2 ] || { usage; exit 1; }
+    llama_arm_only "$@"
     run_pair "$(pair_key "$@")" "$@"
 }
 
 cmd_replicate() {
     [ $# -ge 2 ] || { usage; exit 1; }
+    llama_arm_only "$@"
     local key prev
     key="$(pair_key "$@")"
     prev="$(last_record "$key")"

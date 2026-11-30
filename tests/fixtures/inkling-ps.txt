@@ -1,0 +1,1 @@
+4242 120 3.2 /home/johnandersen777/src/johnandersen777/local-models/inkspren/target/release/inkspren serve --model iq3 --ctx 262144 --max-tokens 16384 --profile fast --loopcd hidden --drafter auto --active-requests 1 --parking-ram-mib 4096 --parking-sessions 1 --parking-device-after 60 --port 12434

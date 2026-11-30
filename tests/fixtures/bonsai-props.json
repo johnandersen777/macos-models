@@ -1,0 +1,9 @@
+{
+  "model_path": "/home/johnandersen777/src/johnandersen777/local-models/models/Ternary-Bonsai-2-27B-PQ2_0.gguf",
+  "n_ctx": 262144,
+  "default_generation_settings": {
+    "params": {
+      "n_ctx": 262144
+    }
+  }
+}

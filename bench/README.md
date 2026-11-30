@@ -76,3 +76,21 @@ its mislabelled `token_embd.weight` with `scripts/patch_dspark_gguf.py`, set
 dspark pack" claim is obsolete. The `ngram-*` types remain the default for
 copy-heavy edits and need no drafter — they draft from repeated n-grams already
 in the context, which suits code editing.
+
+## Inkling 2 Mini — harness pending
+
+**No Inkling tok/s number is settled.** The wall-clock harness named in
+`docs/plans/0001-inkling-rocm.md` P6 has not landed (committed) yet:
+
+| Planned file | Purpose |
+|---|---|
+| `bench/inkling.py` | Anthropic Messages client: wall clock, SSE TTFT, usage tokens |
+| `bench/bench_inkling.py` | reps >=2 with CV/MDE, context curve, `run-*.json` |
+| `bench/inkling_configs.py` | pinned ctx/KV/drafter arms |
+
+Until they land, do not point `bench.py`/`configs.py` at inkspren: the flags and
+the `/props` timings block are llama.cpp-only. Differences the harness must
+carry: readiness is `/v1/models` id `inkling-2-mini` (no `/health` or `/props`);
+`run` is for KV8/KV4 full-window, `bench` is FP16-only at <=131072; wall clock
+includes HTTP. Record binary sha256, flags, KV tier, drafter, prompt tokens and
+VRAM peak with every arm.
