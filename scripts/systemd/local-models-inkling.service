@@ -22,7 +22,9 @@ Wants=network-online.target
 Conflicts=local-models.service
 
 [Service]
-Type=simple
+# Type=exec makes a failed launcher exec (for example user_home_t after an
+# edit) fail the unit immediately instead of leaving ExecStartPost polling.
+Type=exec
 User=johnandersen777
 Group=johnandersen777
 WorkingDirectory=/home/johnandersen777/src/johnandersen777/local-models
@@ -36,10 +38,10 @@ Environment=INKSPREN_PORT=12434
 Environment=INKSPREN_PARKING_RAM_MIB=2048
 Environment=CTX_SIZE=262144
 ExecStart=/home/johnandersen777/src/johnandersen777/local-models/scripts/run_inkspren.sh
-ExecStartPost=/home/johnandersen777/src/johnandersen777/local-models/scripts/inkling_ready.sh 12434 900
+ExecStartPost=/home/johnandersen777/src/johnandersen777/local-models/scripts/inkling_ready.sh 12434 180
 Restart=on-failure
 RestartSec=10
-TimeoutStartSec=900
+TimeoutStartSec=300
 TimeoutStopSec=60
 LimitNOFILE=65536
 
