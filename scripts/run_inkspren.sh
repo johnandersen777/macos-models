@@ -15,6 +15,7 @@ MODEL="${INKLING_MODEL:-iq3}"
 CTX_SIZE="${CTX_SIZE:-262144}"
 MAX_TOKENS="${MAX_TOKENS:-}"
 DRAFTER="${INKLING_DRAFTER:-auto}"
+KV8="${INKSPREN_KV8:-0}"
 ACTIVE_REQUESTS="${INKSPREN_ACTIVE_REQUESTS:-1}"
 PARKING_RAM_MIB="${INKSPREN_PARKING_RAM_MIB:-4096}"
 PARKING_SESSIONS="${INKSPREN_PARKING_SESSIONS:-1}"
@@ -55,12 +56,17 @@ ARGS=(
     --port "$PORT"
 )
 [[ -n "$MAX_TOKENS" ]] && ARGS+=(--max-tokens "$MAX_TOKENS")
+[[ "$KV8" == "1" ]] && ARGS+=(--kv8)
 [[ -n "$PARKING_DISK" ]] && ARGS+=(--parking-disk "$PARKING_DISK")
 
 echo "inkspren : $BIN" >&2
 echo "model    : $MODEL  assets: $INK_ASSET_CACHE" >&2
 echo "listen   : 127.0.0.1:$PORT  ctx=$CTX_SIZE  max_tokens=${MAX_TOKENS:-per-request}" >&2
-echo "kv       : auto KV8 + sparse KV4 migration  drafter=$DRAFTER" >&2
+if [[ "$KV8" == "1" ]]; then
+    echo "kv       : dense KV8, no sparse migration (checkpointable)  drafter=$DRAFTER" >&2
+else
+    echo "kv       : auto KV8 + sparse KV4 migration (sparse disables checkpoints)  drafter=$DRAFTER" >&2
+fi
 echo "parking  : ram=${PARKING_RAM_MIB}MiB sessions=$PARKING_SESSIONS disk=${PARKING_DISK:-off}" >&2
 
 # shellcheck disable=SC2206

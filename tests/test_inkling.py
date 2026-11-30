@@ -528,6 +528,7 @@ def test_launcher_flags_follow_env_overrides(launcher) -> None:
         "INKSPREN_PARKING_SESSIONS": "2",
         "INKSPREN_PARKING_DEVICE_AFTER": "10",
         "INKSPREN_PARKING_DISK": "/tmp/inkling-parking",
+        "INKSPREN_KV8": "1",
         "INK_OFFLINE": "0",
     }
     args, env = _parse_dry_run(_run_launcher(bin_path, cache, overrides))
@@ -556,6 +557,7 @@ def test_launcher_flags_follow_env_overrides(launcher) -> None:
         "9123",
         "--max-tokens",
         "2048",
+        "--kv8",
         "--parking-disk",
         "/tmp/inkling-parking",
     ]

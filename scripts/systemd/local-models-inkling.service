@@ -35,7 +35,9 @@ Environment=INK_ASSET_CACHE=/home/johnandersen777/src/johnandersen777/local-mode
 Environment=INK_OFFLINE=1
 Environment=LD_LIBRARY_PATH=/opt/rocm/lib
 Environment=INKSPREN_PORT=12434
-Environment=INKSPREN_PARKING_RAM_MIB=2048
+Environment=INKSPREN_PARKING_RAM_MIB=6144
+Environment=INKSPREN_PARKING_SESSIONS=1
+Environment=INKSPREN_KV8=1
 Environment=CTX_SIZE=262144
 ExecStart=/home/johnandersen777/src/johnandersen777/local-models/scripts/run_inkspren.sh
 ExecStartPost=/home/johnandersen777/src/johnandersen777/local-models/scripts/inkling_ready.sh 12434 180
