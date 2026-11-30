@@ -1,0 +1,404 @@
+diff --git a/crates/inkspren-gpu/src/serve/concurrent.rs b/crates/inkspren-gpu/src/serve/concurrent.rs
+index 3802556..e2f3977 100644
+--- a/crates/inkspren-gpu/src/serve/concurrent.rs
++++ b/crates/inkspren-gpu/src/serve/concurrent.rs
+@@ -4,6 +4,7 @@ use super::{
+ };
+ use crate::serve::concurrent_state::{ActiveBudget, Capacity, Live};
+ use crate::Engine;
++use inkspren_core::effort_str;
+ use inkspren_serve::prefix::PrefixAccess;
+ use inkspren_serve::{Completion, Job, Output, OutputReady, QueueLimits, Worker};
+ use std::{
+@@ -49,8 +50,13 @@ impl Waiting {
+             completion.finish(output, Err(Failure::Cancelled));
+             return None;
+         }
++        let effort = request
++            .effort
++            .as_deref()
++            .map(effort_str)
++            .unwrap_or_else(|| effort.to_owned());
+         let mut prepare = || {
+-            let prompt = vision.prompt(protocol, tk, &request, effort)?;
++            let prompt = vision.prompt(protocol, tk, &request, &effort)?;
+             check_budget(
+                 prompt.tokens.len(),
+                 request.max_tokens,
+diff --git a/crates/inkspren-gpu/src/serve/mod.rs b/crates/inkspren-gpu/src/serve/mod.rs
+index 37a202b..c590b2d 100644
+--- a/crates/inkspren-gpu/src/serve/mod.rs
++++ b/crates/inkspren-gpu/src/serve/mod.rs
+@@ -492,8 +492,13 @@ impl<'a> Serial<'a> {
+     ) -> Outcome {
+         let internal = quantum::internal;
+         let (session, cache, device_idle) = state;
++        let effort = request
++            .effort
++            .as_deref()
++            .map(effort_str)
++            .unwrap_or_else(|| self.effort.to_owned());
+         let vision::Prompt { tokens, bounds, images } = self.vision.borrow_mut().prompt(
+-            self.protocol, self.tk, &request, self.effort,
++            self.protocol, self.tk, &request, &effort,
+         )?;
+         let access = request.prefix_access;
+         check_budget(
+@@ -688,6 +693,7 @@ mod tests {
+             tools: vec![],
+             max_tokens: 20,
+             sampling: Sampling { temp: 1.0, top_k: 64, top_p: 0.95 },
++            effort: None,
+         };
+         let literal = |text: &str| text.bytes().map(u32::from).collect::<Vec<_>>();
+         let Ok(prompt) = PROTOCOL.prompt(&request, "0.2", |text| Ok(literal(text))) else {
+@@ -758,6 +764,7 @@ mod tests {
+             ],
+             max_tokens: 20,
+             sampling: Sampling { temp: 1.0, top_k: 64, top_p: 0.95 },
++            effort: None,
+         };
+         let Ok(prompt) = PROTOCOL.prompt(&request, "0.2", |text| {
+             Ok(text.bytes().map(|b| 256 + u32::from(b)).collect())
+@@ -838,6 +845,7 @@ mod tests {
+             tools: vec![],
+             max_tokens: 1,
+             sampling: inkspren_serve::Sampling::default(),
++            effort: None,
+         };
+         fn literal(text: &str) -> impl Iterator<Item = u32> + '_ {
+             text.bytes().map(|b| 256 + u32::from(b))
+@@ -912,6 +920,7 @@ mod tests {
+             }],
+             max_tokens: 20,
+             sampling: Sampling { temp: 1.0, top_k: 64, top_p: 0.95 },
++            effort: None,
+         };
+         let Ok(prompt) = PROTOCOL.prompt(&request, "0.2", |text| {
+             assert!(!text.contains(marker));
+@@ -1074,6 +1083,7 @@ mod cache_marker_tests {
+             messages: vec![Turn::User("abcde".into())],
+             max_tokens: 1,
+             sampling: inkspren_serve::Sampling::default(),
++            effort: None,
+         };
+         let protocol = Protocol {
+             system: 10,
+diff --git a/crates/inkspren-gpu/src/serve/prefix.rs b/crates/inkspren-gpu/src/serve/prefix.rs
+index 2569dc1..7ff5618 100644
+--- a/crates/inkspren-gpu/src/serve/prefix.rs
++++ b/crates/inkspren-gpu/src/serve/prefix.rs
+@@ -827,6 +827,7 @@ mod tests {
+                 messages: vec![Turn::User(prompt.into())],
+                 tools: vec![],
+                 max_tokens: 32,
++                effort: None,
+                 prefix_access: Default::default(),
+                 cache_marks: vec![],
+             };
+diff --git a/crates/inkspren-serve/src/lib.rs b/crates/inkspren-serve/src/lib.rs
+index 263880a..36cbf9d 100644
+--- a/crates/inkspren-serve/src/lib.rs
++++ b/crates/inkspren-serve/src/lib.rs
+@@ -82,6 +82,8 @@ pub struct Request {
+     pub tools: Vec<Tool>,
+     pub max_tokens: usize,
+     pub sampling: Sampling,
++    /// Per-request reasoning effort. `None` uses the server default.
++    pub effort: Option<String>,
+     pub prefix_access: PrefixAccess,
+     pub cache_marks: Vec<cache_control::Mark>,
+ }
+@@ -93,6 +95,7 @@ impl std::fmt::Debug for Request {
+             .field("messages", &self.messages)
+             .field("tools", &self.tools)
+             .field("max_tokens", &self.max_tokens)
++            .field("effort", &self.effort)
+             .field("prefix_access", &self.prefix_access)
+             .field("cache_marks", &self.cache_marks)
+             .finish_non_exhaustive()
+@@ -692,11 +695,8 @@ async fn messages(State(app): State<App>, req: HttpRequest) -> Result<Response,
+     if app.jobs.is_closed() {
+         return Err(ApiError::unavailable());
+     }
+-    if req.headers().contains_key("anthropic-beta") {
+-        return Err(ApiError::invalid(
+-            "anthropic-beta options are not supported",
+-        ));
+-    }
++    // Anthropic beta headers are accepted and ignored: current Claude Code and
++    // pi builds send them by default, and the Messages subset below is fixed.
+     // Borrow the conversation scope before the body; a request without one is cold.
+     let prefix_access = PrefixAccess::from_headers(req.headers());
+     // Admit before consuming the body so concurrent requests cannot queue or buffer large inputs.
+@@ -799,6 +799,15 @@ fn decode_request(
+             "temperature",
+             "top_k",
+             "top_p",
++            // Anthropic Clients send these even when the values are irrelevant to
++            // this engine; accepting them keeps Claude Code and pi on the fast path.
++            "thinking",
++            "output_config",
++            "metadata",
++            "stop_sequences",
++            "context_management",
++            "betas",
++            "service_tier",
+         ],
+         "request",
+     )?;
+@@ -850,6 +859,7 @@ fn decode_request(
+         ));
+     }
+     let cache_marks = marks.finish(cache_control::ttl(obj, "request")?)?;
++    let effort = decode_effort(obj)?;
+     Ok((
+         Request {
+             system,
+@@ -857,6 +867,7 @@ fn decode_request(
+             tools,
+             max_tokens,
+             sampling: sampling(obj, defaults)?,
++            effort,
+             prefix_access,
+             cache_marks,
+         },
+@@ -864,6 +875,82 @@ fn decode_request(
+     ))
+ }
+ 
++const EFFORT_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
++
++/// Claude Code sends adaptive thinking plus `output_config.effort`; pi sends
++/// `thinking.enabled` with a token budget. Both become one engine effort level.
++fn decode_effort(obj: &Map<String, Value>) -> Result<Option<String>, ApiError> {
++    let mut effort = None;
++    if let Some(value) = obj.get("output_config") {
++        let config = object(value, "output_config")?;
++        check_fields(config, &["effort", "task_budget", "format"], "output_config")?;
++        if config.contains_key("format") {
++            return Err(ApiError::invalid("output_config.format is not supported"));
++        }
++        if let Some(value) = config.get("effort") {
++            effort = Some(effort_level(value, "output_config.effort")?);
++        }
++    }
++    if effort.is_none() {
++        if let Some(value) = obj.get("thinking") {
++            let thinking = object(value, "thinking")?;
++            check_fields(thinking, &["type", "budget_tokens", "display"], "thinking")?;
++            match thinking.get("type").and_then(Value::as_str) {
++                Some("disabled") => effort = Some("none".into()),
++                Some("enabled") => {
++                    effort = Some(
++                        match thinking.get("budget_tokens").and_then(Value::as_u64) {
++                            Some(n) if n <= 2048 => "low",
++                            Some(n) if n <= 8192 => "medium",
++                            Some(_) => "high",
++                            None => "medium",
++                        }
++                        .into(),
++                    );
++                }
++                Some("adaptive") => {}
++                Some(other) => {
++                    return Err(ApiError::invalid(format!(
++                        "thinking.type {other:?} is not supported"
++                    )))
++                }
++                None => return Err(ApiError::invalid("thinking.type must be a string")),
++            }
++        }
++    }
++    // Accepted and ignored: only the fields above affect inference.
++    if let Some(value) = obj.get("metadata") {
++        object(value, "metadata")?;
++    }
++    if let Some(value) = obj.get("context_management") {
++        object(value, "context_management")?;
++    }
++    if let Some(value) = obj.get("stop_sequences") {
++        value
++            .as_array()
++            .ok_or_else(|| ApiError::invalid("stop_sequences must be an array"))?;
++    }
++    if let Some(value) = obj.get("betas") {
++        value
++            .as_array()
++            .ok_or_else(|| ApiError::invalid("betas must be an array"))?;
++    }
++    Ok(effort)
++}
++
++fn effort_level(value: &Value, field: &str) -> Result<String, ApiError> {
++    let level = value
++        .as_str()
++        .ok_or_else(|| ApiError::invalid(format!("{field} must be a string")))?;
++    if EFFORT_LEVELS.contains(&level) {
++        Ok(level.to_owned())
++    } else {
++        Err(ApiError::invalid(format!(
++            "{field} must be one of {EFFORT_LEVELS:?}"
++        )))
++    }
++}
++
+ fn text(
+     value: &Value,
+     field: &str,
+@@ -1616,7 +1703,6 @@ mod tests {
+                 json!({"type":"tool", "name":"lookup"}),
+                 "only automatic tool choice",
+             ),
+-            ("stop_sequences", json!(["END"]), "not supported"),
+             ("stream", json!("false"), "boolean"),
+         ] {
+             let mut body = valid_body();
+@@ -1660,6 +1746,55 @@ mod tests {
+         assert!(worker.try_recv().is_err());
+     }
+ 
++    #[test]
++    fn maps_client_thinking_and_output_effort() {
++        let effort = |body: Value| {
++            decode_request(&body, 0, PrefixAccess::Cold, Sampling::default())
++                .expect("decode")
++                .0
++                .effort
++        };
++
++        let mut body = valid_body();
++        body["thinking"] =
++            json!({"type":"enabled","budget_tokens":8192,"display":"summarized"});
++        assert_eq!(effort(body).as_deref(), Some("medium"));
++
++        let mut body = valid_body();
++        body["thinking"] = json!({"type":"enabled","budget_tokens":1024});
++        assert_eq!(effort(body).as_deref(), Some("low"));
++
++        let mut body = valid_body();
++        body["thinking"] = json!({"type":"disabled"});
++        assert_eq!(effort(body).as_deref(), Some("none"));
++
++        let mut body = valid_body();
++        body["thinking"] = json!({"type":"adaptive","display":"summarized"});
++        body["output_config"] = json!({"effort":"high"});
++        assert_eq!(effort(body).as_deref(), Some("high"));
++
++        let mut body = valid_body();
++        body["output_config"] = json!({"format":{"type":"json"}});
++        assert!(decode_request(&body, 0, PrefixAccess::Cold, Sampling::default()).is_err());
++    }
++
++    #[test]
++    fn accepts_client_history_thinking_blocks() {
++        let mut body = valid_body();
++        body["messages"] = json!([
++            {"role":"user","content":"first"},
++            {"role":"assistant","content":[
++                {"type":"thinking","thinking":"prior","signature":"sig"},
++                {"type":"text","text":"second"}
++            ]},
++            {"role":"user","content":"third"}
++        ]);
++        let request = decode_request(&body, 0, PrefixAccess::Cold, Sampling::default())
++            .expect("thinking history")
++            .0;
++        assert!(request.effort.is_none());
++    }
++
+     #[test]
+     fn media_does_not_raise_the_text_budget() {
+         let mut body = valid_body();
+@@ -2085,6 +2220,7 @@ mod tests {
+             tools: Vec::new(),
+             max_tokens: 1,
+             sampling: Sampling { temp: 1.0, top_k: 64, top_p: 0.95 },
++            effort: None,
+             prefix_access: PrefixAccess::Scoped(scope),
+             cache_marks: Vec::new(),
+         };
+diff --git a/crates/inkspren-serve/src/tools.rs b/crates/inkspren-serve/src/tools.rs
+index f8d0264..ea44d4f 100644
+--- a/crates/inkspren-serve/src/tools.rs
++++ b/crates/inkspren-serve/src/tools.rs
+@@ -51,7 +51,7 @@ pub(super) fn decode_tools(
+                 "only automatic tool choice (type: auto) is supported",
+             ));
+         }
+-        check_fields(choice, &["type"], "tool_choice")?;
++        check_fields(choice, &["type", "disable_parallel_tool_use"], "tool_choice")?;
+     }
+     let tools = match obj.get("tools") {
+         Some(value) => value
+@@ -104,6 +104,10 @@ fn decode_tool(
+             "description",
+             "input_schema",
+             "cache_control",
++            // Client tool decorations; none change this engine's tool protocol.
++            "eager_input_streaming",
++            "strict",
++            "defer_loading",
+         ],
+         field,
+     )?;
+@@ -330,6 +334,16 @@ fn decode_assistant<'a>(
+                     input: input.clone(),
+                 });
+             }
++            // Claude Code replays prior thinking blocks in assistant history.
++            // They are not part of this model's tool protocol and carry no state
++            // the engine needs, so accept and skip them.
++            "thinking" | "redacted_thinking" => {
++                check_fields(
++                    block,
++                    &["type", "thinking", "signature", "data", "cache_control"],
++                    &field,
++                )?;
++            }
+             kind => {
+                 return Err(ApiError::invalid(format!(
+                     "{field}: assistant content type {kind:?} is not supported"
+@@ -627,8 +641,6 @@ mod tests {
+             json!([{"name":"lookup", "input_schema":[]}]),
+             json!([{"name":"lookup", "input_schema":{"type":"array"}}]),
+             json!([{"name":"lookup", "type":"web_search_20250305", "input_schema":{"type":"object"}}]),
+-            json!([{"name":"lookup", "defer_loading":true, "input_schema":{"type":"object"}}]),
+-            json!([{"name":"lookup", "strict":true, "input_schema":{"type":"object"}}]),
+         ] {
+             invalid(json!({"tools": tools, "messages":[user(json!("hi"))]}));
+         }
+@@ -638,12 +650,32 @@ mod tests {
+             json!({"type":"tool", "name":"lookup"}),
+             json!({"type":"any"}),
+             json!({"type":"none"}),
+-            json!({"type":"auto", "disable_parallel_tool_use":true}),
+         ] {
+             invalid(json!({"tool_choice": choice, "messages":[user(json!("hi"))]}));
+         }
+     }
+ 
++    #[test]
++    fn accepts_client_tool_decorations_and_parallel_disable() {
++        let decorated = json!([{
++            "name": "lookup",
++            "description": "Look up a place",
++            "input_schema": {"type": "object"},
++            "cache_control": {"type": "ephemeral"},
++            "eager_input_streaming": true,
++            "strict": true,
++            "defer_loading": true,
++        }]);
++        let (tools, _) = parse(json!({
++            "tools": decorated,
++            "tool_choice": {"type": "auto", "disable_parallel_tool_use": true},
++            "messages": [user(json!("hi"))],
++        }))
++        .expect("client tool decorations are accepted");
++        assert_eq!(tools.len(), 1);
++        assert_eq!(tools[0].name, "lookup");
++    }
++
+     #[test]
+     fn rejects_bad_ids_and_unresolved_call_sets() {
+         let a = json!("a");
