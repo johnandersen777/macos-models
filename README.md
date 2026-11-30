@@ -53,6 +53,7 @@ Bonsai/llama.cpp below stays as the rollback and measurement control.
 | Port | `12434` production; `8899` only with `INKSPREN_PORT=8899` |
 | Readiness | `GET /v1/models` lists `inkling-2-mini` — there is **no `/health` or `/props`** |
 | API | Anthropic Messages `/v1/messages` |
+| KV / cache | `INKSPREN_KV8=1`: dense KV8, checkpointable; sparse KV4 is faster cold but disables prompt cache |
 | Window | `CTX_SIZE=262144`; `serve` rejects `input >= ctx`, so the prompt must be **strictly smaller than ctx** |
 
 Build and fetch once:

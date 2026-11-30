@@ -26,6 +26,9 @@ Messages. Bonsai/llama.cpp stays as rollback/control. Plan:
 
 - Measured load: ROCm load 9.0 s, ready 14.1 s, **12.24 GiB VRAM idle**
   (weights + KV8 + DFlash2), 3.68 GiB headroom.
+- Prompt cache needs a **strict extension**. Identical replay misses. Sparse
+  KV4 disables capture; production uses dense KV8 (`INKSPREN_KV8=1`) with
+  6 GiB parking and one session.
 - The 262K window is real, but `serve` rejects `input >= ctx`; keep the prompt
   **strictly under `CTX_SIZE`**.
 - **No Inkling tok/s number is settled.** `bench/inkling.py` and

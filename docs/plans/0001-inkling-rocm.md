@@ -182,6 +182,25 @@ Cutover fixes, each found by replaying a real client request:
 Production verification: `inkling-pi -p "say hi"` and `inkling-claude -p "say hi"`
 both exit 0 against `:12434` (Claude sends 93 tool definitions).
 
+### Prompt cache (measured)
+
+- Reuse requires a **strict extension**: `saved.len() < tokens.len()` and
+  `tokens.starts_with(saved)` (`chat/prompt_prefix.rs:3-5`). Re-sending an
+  identical prompt is a miss by design; append a new turn.
+- Sparse KV4 migration disables checkpoint capture (`paged_prefix.rs:55-58`:
+  the exact format cannot represent WHT summaries). Auto KV8 therefore buys
+  speed but loses the prompt cache at depth.
+- Dense KV8 (`INKSPREN_KV8=1`) keeps capture. 33K: cold 9.9 s → turn 2
+  **0.49 s**, `restored=32015`, prefill 318 ms.
+- 234K checkpoint is **3.98 GB**; 6 GiB parking and one session hold it.
+
+| mode | prefill @234K | decode @234K | checkpoint | VRAM peak |
+|---|---:|---:|---|---:|
+| auto KV8 + sparse KV4 | 790–802 tok/s | 34–39 tok/s | no | lower |
+| dense KV8 (`--kv8`) | 558 tok/s | 14 tok/s | **3.98 GB** | 15.42 GiB |
+
+Production uses dense KV8: slower single cold turn, viable multi-turn agent.
+
 - Readiness: `curl -fsS http://127.0.0.1:8899/v1/models`.
 - Probe text, SSE, tool call, `cache_control`, and a 240K-input request.
 - Test `--ctx 278528` variant for a true 262K-token prompt (input-only window).
